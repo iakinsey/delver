@@ -25,8 +25,29 @@ func clearProtectedRequestReferences(request *message.FetcherRequest, match func
 	return changed
 }
 
+// Purge predicates describe an immutable captured target set, not live policy.
+// Repeated metadata field names, origins and sites otherwise undergo the same
+// URL normalization thousands of times. Bound both entry count and key length;
+// the cache belongs only to this scan and is never used at a write fence.
+func memoizePurgeMatch(match func(string) bool) func(string) bool {
+	cache := make(map[string]bool)
+	return func(raw string) bool {
+		if matched, ok := cache[raw]; ok {
+			return matched
+		}
+		matched := match(raw)
+		if len(cache) < 1024 && len(raw) <= 512 {
+			// References may pass a small substring of a much larger diagnostic.
+			// Copy it so the length bound also bounds retained backing storage.
+			cache[strings.Clone(raw)] = matched
+		}
+		return matched
+	}
+}
+
 // PurgeMatching uses seek continuations rather than retaining the frontier.
 func (s *Store) PurgeMatching(ctx context.Context, match func(string) bool) error {
+	match = memoizePurgeMatch(match)
 	if err := s.purgeRepeated(ctx, match); err != nil {
 		return err
 	}
@@ -42,6 +63,7 @@ func (s *Store) PurgeMatching(ctx context.Context, match func(string) bool) erro
 			e := s.update(func(tx *badger.Txn) error {
 				opts := badger.DefaultIteratorOptions
 				opts.PrefetchValues = false
+				opts.Prefix = []byte(prefix)
 				it := tx.NewIterator(opts)
 				defer it.Close()
 				start := prefix
@@ -297,6 +319,7 @@ func (s *Store) PurgeMatching(ctx context.Context, match func(string) bool) erro
 }
 
 func (s *Store) VerifyNoMatches(ctx context.Context, match func(string) bool) error {
+	match = memoizePurgeMatch(match)
 	cursor := ""
 	for {
 		n := 0

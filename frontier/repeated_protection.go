@@ -25,7 +25,10 @@ func (s *Store) purgeRepeated(ctx context.Context, match func(string) bool) erro
 			n := 0
 			s.mu.Lock()
 			err := s.update(func(tx *badger.Txn) error {
-				it := tx.NewIterator(badger.DefaultIteratorOptions)
+				opts := badger.DefaultIteratorOptions
+				opts.Prefix = []byte(prefix)
+				opts.PrefetchValues = false
+				it := tx.NewIterator(opts)
 				defer it.Close()
 				start := prefix
 				if cursor != "" {

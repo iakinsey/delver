@@ -326,76 +326,28 @@ func (s *Store) repeatedDiscoveryWindow(tx *badger.Txn, limit int) ([]discoveryE
 	if !state.Ready || s.repeatedSettings().Mode != "deprioritize" {
 		return nil, false, nil
 	}
-	lists := [2][]discoveryEntry{}
-	opts := badger.DefaultIteratorOptions
-	opts.PrefetchValues = false
-	for class := 0; class < 2; class++ {
+	readers := [2]*repeatedDiscoveryReader{}
+	for class := range readers {
 		prefix := fmt.Sprintf("repeated/ready/%d/", class)
-		opts.Prefix = []byte(prefix)
 		var cursor string
 		if e := repeatedRead(tx, fmt.Sprintf("repeated/stage_cursor/%d", class), &cursor); e != nil {
 			return nil, false, e
 		}
-		it := tx.NewIterator(opts)
-		cursorKey, cursorBit := cursor, -1
+		opts := badger.DefaultIteratorOptions
+		opts.PrefetchValues = false
+		opts.Prefix = []byte(prefix)
+		r := &repeatedDiscoveryReader{tx: tx, it: tx.NewIterator(opts), prefix: prefix, class: class, limit: limit, cursorKey: cursor, cursorBit: -1}
+		defer r.it.Close()
 		if parts := strings.Split(cursor, "|"); len(parts) == 2 {
-			cursorKey = parts[0]
-			cursorBit, _ = strconv.Atoi(parts[1])
+			r.cursorKey = parts[0]
+			r.cursorBit, _ = strconv.Atoi(parts[1])
 		}
-		chunks := 0
-		scan := func(start string, wrap bool) error {
-			for it.Seek([]byte(start)); it.ValidForPrefix([]byte(prefix)) && len(lists[class]) < limit && chunks < limit; it.Next() {
-				key := string(it.Item().Key())
-				if wrap && cursorKey != "" && key > cursorKey {
-					break
-				}
-				chunks++
-				suffix := strings.TrimPrefix(key, prefix)
-				digest, first, e := chunkIdentity("discovery/" + suffix)
-				if e != nil {
-					return e
-				}
-				var c repeatedChunk
-				if e := repeatedRead(tx, "repeated/chunk/"+suffix, &c); e != nil {
-					return e
-				}
-				bits := c.Normal
-				if class == 1 {
-					bits = c.Repeated
-				}
-				for i := 0; i < 128 && len(lists[class]) < limit; i++ {
-					if key == cursorKey && ((!wrap && i <= cursorBit) || (wrap && i > cursorBit)) {
-						continue
-					}
-					if !bitHas(bits, i) {
-						continue
-					}
-					k := fmt.Sprintf("staged/%s/%08d", digest, first+i)
-					entry := discoveryEntry{key: k, route: fmt.Sprintf("%s|%03d", key, i), routeClass: class, repeated: class == 1}
-					if e := read(tx, k, &entry.request); e == badger.ErrKeyNotFound {
-						entry.stale = true
-					} else if e != nil {
-						return e
-					}
-					lists[class] = append(lists[class], entry)
-				}
-			}
-			return nil
+		start := prefix
+		if r.cursorKey != "" {
+			start = r.cursorKey
 		}
-		if cursorKey != "" {
-			if e := scan(cursorKey, false); e != nil {
-				it.Close()
-				return nil, false, e
-			}
-		}
-		if len(lists[class]) < limit {
-			if e := scan(prefix, cursorKey != ""); e != nil {
-				it.Close()
-				return nil, false, e
-			}
-		}
-
-		it.Close()
+		r.it.Seek([]byte(start))
+		readers[class] = r
 	}
 	var step uint64
 	if e := repeatedRead(tx, "repeated/stage_step", &step); e != nil {
@@ -407,23 +359,98 @@ func (s *Store) repeatedDiscoveryWindow(tx *badger.Txn, limit int) ([]discoveryE
 	}
 	step += deferred
 	out := make([]discoveryEntry, 0, limit)
-	positions := [2]int{}
 	for len(out) < limit {
 		class := 0
 		if repeatedTurn(step, s.repeatedSettings().AdmissionShare) {
 			class = 1
 		}
-		if positions[class] >= len(lists[class]) {
-			class = 1 - class
+		entry, ok, err := readers[class].next()
+		if err != nil {
+			return nil, false, err
 		}
-		if positions[class] >= len(lists[class]) {
+		if !ok {
+			entry, ok, err = readers[1-class].next()
+			if err != nil {
+				return nil, false, err
+			}
+		}
+		if !ok {
 			break
 		}
-		out = append(out, lists[class][positions[class]])
-		positions[class]++
+		out = append(out, entry)
 		step++
 	}
 	return out, true, nil
+}
+
+// Each class advances only when selected, borrowing from the other when empty.
+// Keep the old per-class chunk budget and cursor/wrap rules, but decode only
+// payloads that enter the returned window rather than two complete windows.
+// All iterator/chunk state belongs to this read transaction, never a cache
+// that could outlive a purge or routing update.
+type repeatedDiscoveryReader struct {
+	tx                         *badger.Txn
+	it                         *badger.Iterator
+	prefix, cursorKey          string
+	class, limit, cursorBit    int
+	chunks, bit, first         int
+	key, digest                string
+	bits                       [2]uint64
+	loaded, wrapped, exhausted bool
+}
+
+func (r *repeatedDiscoveryReader) next() (discoveryEntry, bool, error) {
+	for !r.exhausted {
+		if r.loaded {
+			for r.bit < 128 {
+				i := r.bit
+				r.bit++
+				if r.key == r.cursorKey && ((!r.wrapped && i <= r.cursorBit) || (r.wrapped && i > r.cursorBit)) || !bitHas(r.bits, i) {
+					continue
+				}
+				key := fmt.Sprintf("staged/%s/%08d", r.digest, r.first+i)
+				entry := discoveryEntry{key: key, route: fmt.Sprintf("%s|%03d", r.key, i), routeClass: r.class, repeated: r.class == 1}
+				if err := read(r.tx, key, &entry.request); err == badger.ErrKeyNotFound {
+					entry.stale = true
+				} else if err != nil {
+					return discoveryEntry{}, false, err
+				}
+				return entry, true, nil
+			}
+			r.it.Next()
+			r.loaded = false
+		}
+		if r.chunks >= r.limit {
+			break
+		}
+		if !r.it.ValidForPrefix([]byte(r.prefix)) || r.wrapped && r.cursorKey != "" && string(r.it.Item().Key()) > r.cursorKey {
+			if r.wrapped || r.cursorKey == "" {
+				break
+			}
+			r.it.Seek([]byte(r.prefix))
+			r.wrapped = true
+			continue
+		}
+		r.chunks++
+		r.key = string(r.it.Item().Key())
+		suffix := strings.TrimPrefix(r.key, r.prefix)
+		var err error
+		r.digest, r.first, err = chunkIdentity("discovery/" + suffix)
+		if err != nil {
+			return discoveryEntry{}, false, err
+		}
+		var chunk repeatedChunk
+		if err := repeatedRead(r.tx, "repeated/chunk/"+suffix, &chunk); err != nil {
+			return discoveryEntry{}, false, err
+		}
+		r.bits = chunk.Normal
+		if r.class == 1 {
+			r.bits = chunk.Repeated
+		}
+		r.loaded, r.bit = true, 0
+	}
+	r.exhausted = true
+	return discoveryEntry{}, false, nil
 }
 
 func (s *Store) checkpointRepeatedRoute(tx *badger.Txn, e discoveryEntry) error {
