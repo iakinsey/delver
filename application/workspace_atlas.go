@@ -16,12 +16,13 @@ import (
 var atlasGeneration = make(chan struct{}, 1)
 
 type atlasJob struct {
-	ID     string `json:"id"`
-	State  string `json:"state"`
-	Phase  string `json:"phase"`
-	Error  string `json:"error,omitempty"`
-	cancel context.CancelFunc
-	done   chan struct{}
+	ProtectionDigest string
+	ID               string `json:"id"`
+	State            string `json:"state"`
+	Phase            string `json:"phase"`
+	Error            string `json:"error,omitempty"`
+	cancel           context.CancelFunc
+	done             chan struct{}
 }
 
 const filteredAtlasSuffix = ".traps"
@@ -32,19 +33,24 @@ func (w *Workspace) handleAtlas(ctx context.Context, sourcePath, action string, 
 		snapshotPath += filteredAtlasSuffix
 	}
 	epoch := report.AtlasEpoch(snapshotPath)
+	if err := w.protection.HealthError(); err != nil {
+		return nil, err
+	}
+	digest := w.protection.DestinationDigest()
 	if action != "atlas_generate" && action != "atlas_cancel" && action != "atlas_status" {
+		info, err := report.ReadAtlasInfo(ctx, snapshotPath)
+		if err != nil {
+			return nil, err
+		}
+		if !w.atlasPolicyCompatible(info) {
+			return nil, fmt.Errorf("protection policy changed; regenerate network")
+		}
 		defer func() {
-			if resultErr == nil && ((w.protection != nil && w.protection.HasUnfinished()) || epoch != report.AtlasEpoch(snapshotPath)) {
+			if resultErr == nil && (digest != w.protection.DestinationDigest() || epoch != report.AtlasEpoch(snapshotPath)) {
 				result = nil
 				resultErr = fmt.Errorf("graph invalidated by protection cleanup")
 			}
 		}()
-	}
-	if w.protection != nil && w.protection.HasUnfinished() {
-		if action == "atlas_status" {
-			return map[string]interface{}{"snapshot": nil, "job": nil, "protection_pending": true, "defaults": report.DefaultAtlasOptions()}, nil
-		}
-		return nil, fmt.Errorf("graph unavailable during protection cleanup")
 	}
 	path := snapshotPath
 	var req struct {
@@ -92,7 +98,7 @@ func (w *Workspace) handleAtlas(ctx context.Context, sourcePath, action string, 
 			return nil, fmt.Errorf("another graph is generating; retry after completion")
 		}
 		jobctx, cancel := context.WithTimeout(w.ctx, 30*time.Minute)
-		j := &atlasJob{ID: string(types.NewV4()), State: "running", Phase: "Starting", cancel: cancel, done: make(chan struct{})}
+		j := &atlasJob{ProtectionDigest: digest, ID: string(types.NewV4()), State: "running", Phase: "Starting", cancel: cancel, done: make(chan struct{})}
 		w.atlasJobs[path] = j
 		w.background.Add(1)
 		w.mu.Unlock()
@@ -109,6 +115,7 @@ func (w *Workspace) handleAtlas(ctx context.Context, sourcePath, action string, 
 			w.background.Done()
 			return nil, err
 		}
+		source.SetProtection(w.protection)
 		go func() {
 			defer w.background.Done()
 			defer close(j.done)
@@ -149,7 +156,9 @@ func (w *Workspace) handleAtlas(ctx context.Context, sourcePath, action string, 
 			if err != nil {
 				return nil, err
 			}
-			out["snapshot"] = info
+			if w.atlasPolicyCompatible(info) {
+				out["snapshot"] = info
+			}
 		} else if !os.IsNotExist(err) {
 			return nil, err
 		}
@@ -173,6 +182,53 @@ func (w *Workspace) handleAtlas(ctx context.Context, sourcePath, action string, 
 		return report.AtlasSearch(ctx, path, req.Query, req.Snapshot)
 	}
 	return nil, fmt.Errorf("unknown graph action")
+}
+
+func (w *Workspace) atlasPolicyCompatible(info report.AtlasInfo) bool {
+	return info.ProtectionDigest == w.protection.DestinationDigest() ||
+		info.ProtectionDigest == "" && !w.protection.HasDestinationBlocks()
+}
+
+// Physical report cleanup removes only snapshots from an older protection
+// policy. Current filtered graphs and their generators remain available.
+func (w *Workspace) cleanupProtectionAtlases(ctx context.Context, root string) error {
+	digest := w.protection.DestinationDigest()
+	w.mu.Lock()
+	var stopped []*atlasJob
+	for path, job := range w.atlasJobs {
+		if (path == root+".atlas.sqlite" || path == root+".atlas.sqlite"+filteredAtlasSuffix) && job.ProtectionDigest != digest && job.State == "running" {
+			job.cancel()
+			stopped = append(stopped, job)
+		}
+	}
+	w.mu.Unlock()
+	for _, job := range stopped {
+		select {
+		case <-job.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return report.WithAtlasPublication(func() error {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return removeProtectionAtlasArtifacts(root, func(path string) bool {
+			for _, suffix := range []string{"", filteredAtlasSuffix} {
+				base := root + ".atlas.sqlite" + suffix
+				if path == base || path == base+"-wal" || path == base+"-shm" {
+					info, err := report.ReadAtlasInfo(ctx, base)
+					return err == nil && w.atlasPolicyCompatible(info)
+				}
+				if job := w.atlasJobs[base]; job != nil && job.State == "running" && job.ProtectionDigest == w.protection.DestinationDigest() {
+					temp := base + "." + job.ID + ".tmp"
+					if path == temp || path == temp+"-journal" {
+						return true
+					}
+				}
+			}
+			return false
+		})
+	})
 }
 
 // Deletion waits for cancellation before removing a run directory, preventing

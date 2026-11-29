@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/iakinsey/delver/site"
+	"sync"
 )
 
 type AtlasOptions struct {
@@ -37,18 +38,19 @@ func (o AtlasOptions) Validate() error {
 }
 
 type AtlasInfo struct {
-	RawHosts    int          `json:"raw_hosts,omitempty"`
-	RawEdges    int          `json:"raw_edges,omitempty"`
-	HiddenHosts int          `json:"hidden_hosts,omitempty"`
-	Format      int          `json:"format"`
-	ID          string       `json:"id"`
-	Created     time.Time    `json:"created"`
-	Revision    int64        `json:"revision"`
-	Partial     bool         `json:"partial"`
-	Hosts       int          `json:"hosts"`
-	Edges       int          `json:"edges"`
-	Clusters    int          `json:"clusters"`
-	Options     AtlasOptions `json:"options"`
+	ProtectionDigest string       `json:"protection_digest,omitempty"`
+	RawHosts         int          `json:"raw_hosts,omitempty"`
+	RawEdges         int          `json:"raw_edges,omitempty"`
+	HiddenHosts      int          `json:"hidden_hosts,omitempty"`
+	Format           int          `json:"format"`
+	ID               string       `json:"id"`
+	Created          time.Time    `json:"created"`
+	Revision         int64        `json:"revision"`
+	Partial          bool         `json:"partial"`
+	Hosts            int          `json:"hosts"`
+	Edges            int          `json:"edges"`
+	Clusters         int          `json:"clusters"`
+	Options          AtlasOptions `json:"options"`
 }
 type atlasVertex struct {
 	id             int64
@@ -67,6 +69,10 @@ func (s *Store) GenerateAtlas(ctx context.Context, target, id string, o AtlasOpt
 }
 
 func (s *Store) GenerateFilteredAtlas(ctx context.Context, target, id string, o AtlasOptions, excludedSites []string, progress func(string)) (info AtlasInfo, err error) {
+	if err = s.policy.HealthError(); err != nil {
+		return
+	}
+	digest, blockedHost := s.policy.DestinationHostFilter()
 	excluded := make(map[string]bool, len(excludedSites))
 	for _, name := range excludedSites {
 		excluded[site.Key(name)] = true
@@ -80,7 +86,7 @@ func (s *Store) GenerateFilteredAtlas(ctx context.Context, target, id string, o 
 		return
 	}
 	defer tx.Rollback()
-	info = AtlasInfo{Format: 2, ID: id, Created: time.Now().UTC(), Options: o}
+	info = AtlasInfo{Format: 2, ID: id, Created: time.Now().UTC(), Options: o, ProtectionDigest: digest}
 	var partial, backfilled int
 	if err = tx.QueryRowContext(ctx, "SELECT revision,partial,backfilled FROM meta WHERE id=1").Scan(&info.Revision, &partial, &backfilled); err != nil {
 		return
@@ -114,6 +120,9 @@ func (s *Store) GenerateFilteredAtlas(ctx context.Context, target, id string, o 
 		var v atlasVertex
 		if err = rows.Scan(&v.id, &v.name, &v.known, &v.visited); err != nil {
 			break
+		}
+		if blockedHost != nil && blockedHost(v.name) {
+			continue
 		}
 		if len(excluded) > 0 && excluded[site.Key(v.name)] {
 			info.HiddenHosts++
@@ -360,6 +369,21 @@ func (s *Store) GenerateFilteredAtlas(ctx context.Context, target, id string, o 
 	if err = ctx.Err(); err != nil {
 		return
 	}
-	err = os.Rename(temp, target)
+	err = WithAtlasPublication(func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return s.policy.GuardDestinationDigest(digest, func() error { return os.Rename(temp, target) })
+	})
 	return
+}
+
+var atlasPublication sync.Mutex
+
+// WithAtlasPublication serializes only final file swaps and obsolete-artifact
+// removal. Layout, raster generation, and graph reads never hold this lock.
+func WithAtlasPublication(fn func() error) error {
+	atlasPublication.Lock()
+	defer atlasPublication.Unlock()
+	return fn()
 }

@@ -389,3 +389,11 @@ nav.crawl-actions button[aria-current="page"] {
   margin: 0;
   min-width: 0;
 }
+
+.operation-tabs {
+  margin-bottom: 1rem;
+}
+.operation-tabs [aria-selected="true"] {
+  border-color: #8bbfff;
+  font-weight: 700;
+}

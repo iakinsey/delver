@@ -147,6 +147,14 @@ progress time. Incident `progress` retains completed phase timings. Scanned
 records are not deleted-URL counts. Local verification and verification of
 registered recovery copies are separate completion conditions.
 
+The crawl page places this status in **Operations → Cleanup**, separate from
+command history. Network generation remains available during physical cleanup:
+it filters currently blocked hosts before layout and records the destination
+policy fingerprint in the snapshot. Policy changes invalidate older snapshots
+and fence publication of a generation using outdated rules. Cleanup preserves
+current filtered snapshots and active generators; stale snapshots and interrupted
+generation files are still removed.
+
 Frontier and queue cleanup use bounded transactions and verification passes.
 JSONL cleanup builds a replacement alongside appends and locks the writer only
 for a record-aligned final tail of at most 64 KiB and the durable commit. Plain

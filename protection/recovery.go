@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"github.com/iakinsey/delver/site"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -69,6 +70,81 @@ func (p *Policy) RecoveryPolicy() RecoveryPolicy {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.recoveryPolicyLocked()
+}
+
+// DestinationDigest changes with enforced destinations, not cleanup progress,
+// recovery-copy status, or contextual-rule edits.
+func (p *Policy) DestinationDigest() string {
+	if p == nil {
+		return ""
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.destinationDigestLocked()
+}
+func (p *Policy) destinationDigestLocked() string {
+	if cached := p.recoveryDigest.Load(); cached != nil && cached.(string) != "" {
+		return cached.(string)
+	}
+	digest := p.recoveryPolicyLocked().Digest
+	p.recoveryDigest.Store(digest)
+	return digest
+}
+
+func (p *Policy) HasDestinationBlocks() bool {
+	if p == nil {
+		return false
+	}
+	index := p.current.Load()
+	return index == nil || len(index.domains)+len(index.urls)+len(index.quarantines) != 0
+}
+
+// DestinationHostFilter captures the immutable destination index without
+// copying a potentially large feed. URL-only entries retain URL-level scope.
+func (p *Policy) DestinationHostFilter() (string, func(string) bool) {
+	if p == nil {
+		return "", nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	index := p.current.Load()
+	digest := p.destinationDigestLocked()
+	return digest, func(host string) bool {
+		if index == nil || index.unavailable {
+			return true
+		}
+		if index.quarantines[site.Key(host)] != "" {
+			return true
+		}
+		for h := strings.TrimSuffix(strings.ToLower(host), "."); h != ""; {
+			if len(index.domains[h]) > 0 {
+				return true
+			}
+			at := strings.IndexByte(h, '.')
+			if at < 0 {
+				break
+			}
+			h = h[at+1:]
+		}
+		return false
+	}
+}
+
+// GuardDestinationDigest fences a short snapshot publication against policy
+// activation. Expensive graph generation runs outside the policy lock.
+func (p *Policy) GuardDestinationDigest(digest string, publish func() error) error {
+	if p == nil {
+		return publish()
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.storeError != nil {
+		return ErrUnavailable
+	}
+	if p.destinationDigestLocked() != digest {
+		return ErrChanged
+	}
+	return publish()
 }
 func (p *Policy) pendingRecoveryLocked() int {
 	if len(p.state.RecoveryCopies) == 0 {

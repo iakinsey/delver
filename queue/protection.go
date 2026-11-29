@@ -175,6 +175,15 @@ func (s *crawlQueue) PurgeMatching(ctx context.Context, match func(string) bool)
 					}
 					continue
 				}
+				// The receipt may sort beyond this bounded scan batch. Delete its
+				// referenced objects before removing it with the owning request.
+				if outputs, err := tx.Get(append([]byte("outputs\x00"), key...)); err == nil {
+					if err = outputs.Value(func(raw []byte) error { return cleanupObjectReferences(ctx, raw, match) }); err != nil {
+						return err
+					}
+				} else if err != badger.ErrKeyNotFound {
+					return err
+				}
 				if _, e := tx.Get([]byte("active_ready\x00" + s.params.CrawlID)); e == nil {
 					if e := s.adjustCount(tx, record.State, -1); e != nil {
 						return e

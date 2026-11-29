@@ -76,6 +76,7 @@ export default function Workspace({ defaults }) {
     [busy, setBusy] = useState(false),
     [archived, setArchived] = useState(false),
     [ops, setOps] = useState({}),
+    [operationTab, setOperationTab] = useState("commands"),
     [queue, setQueue] = useState("requests"),
     [failures, setFailures] = useState(null),
     [failureOffset, setFailureOffset] = useState(0);
@@ -419,7 +420,6 @@ export default function Workspace({ defaults }) {
                 <span role="status" className={`crawl-state ${state}`}>
                   {words(state)}
                 </span>
-                <CleanupStatus rows={detail.cleanup || []} />
                 <p>
                   {detail.expert
                     ? "Custom worker pipeline"
@@ -675,20 +675,80 @@ export default function Workspace({ defaults }) {
           <FetchMetrics data={frame.fetch} frontier={stats} />
           <section className="crawl-panel">
             <h2>Operations</h2>
-            {Object.values(ops).length ? (
-              <ul>
-                {Object.values(ops)
-                  .slice(-12)
-                  .map((op) => (
-                    <li key={op.id} role={op.error ? "alert" : undefined}>
-                      {operationTitle(op.action)}: {words(op.state)}
-                      {op.error ? ` — ${op.error}` : ""}
-                    </li>
-                  ))}
-              </ul>
-            ) : (
-              <p>Empty</p>
-            )}
+            <div
+              role="tablist"
+              aria-label="Operations"
+              className="crawl-actions operation-tabs"
+              onKeyDown={(event) => {
+                if (
+                  !["ArrowLeft", "ArrowRight", "Home", "End"].includes(
+                    event.key,
+                  )
+                )
+                  return;
+                event.preventDefault();
+                const next =
+                  event.key === "Home"
+                    ? "commands"
+                    : event.key === "End"
+                      ? "cleanup"
+                      : operationTab === "commands"
+                        ? "cleanup"
+                        : "commands";
+                setOperationTab(next);
+                event.currentTarget
+                  .querySelector(`#operations-${next}`)
+                  .focus();
+              }}
+            >
+              {[
+                ["commands", "Commands"],
+                ["cleanup", "Cleanup"],
+              ].map(([key, label]) => (
+                <button
+                  key={key}
+                  id={`operations-${key}`}
+                  role="tab"
+                  aria-selected={operationTab === key}
+                  aria-controls="operations-panel"
+                  tabIndex={operationTab === key ? 0 : -1}
+                  onClick={() => setOperationTab(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div
+              role="tabpanel"
+              id="operations-panel"
+              aria-labelledby={`operations-${operationTab}`}
+              tabIndex={0}
+            >
+              {operationTab === "cleanup" ? (
+                detail.cleanup?.length ? (
+                  <CleanupStatus rows={detail.cleanup} />
+                ) : (
+                  <p>Empty</p>
+                )
+              ) : (
+                <>
+                  {Object.values(ops).length ? (
+                    <ul>
+                      {Object.values(ops)
+                        .slice(-12)
+                        .map((op) => (
+                          <li key={op.id} role={op.error ? "alert" : undefined}>
+                            {operationTitle(op.action)}: {words(op.state)}
+                            {op.error ? ` — ${op.error}` : ""}
+                          </li>
+                        ))}
+                    </ul>
+                  ) : (
+                    <p>Empty</p>
+                  )}
+                </>
+              )}
+            </div>
             <details>
               <summary>Queues and workers</summary>
               <div className="crawl-table-scroll">

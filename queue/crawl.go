@@ -426,20 +426,23 @@ func (s *crawlQueue) Close() error {
 func (s *crawlQueue) GetChannel() chan types.Message { return s.channel }
 func (s *crawlQueue) EndTransaction(msg types.Message, success bool) error {
 	defer s.finish(msg)
-	err := s.policy.GuardMany(protection.PayloadURLs(msg.Message), func() error { return s.endTransaction(msg, success) })
+	err := s.policy.GuardMany(protection.PayloadURLs(msg.Message), func() error { return s.endTransaction(msg, success, false) })
 	if errors.Is(err, protection.ErrBlocked) {
-		return nil
+		// A blocked delivery is terminal, not an outstanding lease. Keep its
+		// existing payload/output references for physical cleanup, but remove it
+		// from scheduling capacity immediately. No missing record is recreated.
+		return s.policy.GuardMany(nil, func() error { return s.endTransaction(msg, true, true) })
 	}
 	return err
 }
-func (s *crawlQueue) endTransaction(msg types.Message, success bool) error {
+func (s *crawlQueue) endTransaction(msg types.Message, success, blocked bool) error {
 	key, err := s.key(msg)
 	if err != nil {
 		return err
 	}
 	return s.update(context.Background(), func(txn *badger.Txn) error {
 		item, err := txn.Get(key)
-		if err == badger.ErrKeyNotFound && s.policy != nil && errors.Is(s.policy.CheckPayload(msg.Message), protection.ErrBlocked) {
+		if err == badger.ErrKeyNotFound && (blocked || s.policy != nil && errors.Is(s.policy.CheckPayload(msg.Message), protection.ErrBlocked)) {
 			return nil
 		}
 		if err != nil {
@@ -450,7 +453,19 @@ func (s *crawlQueue) endTransaction(msg types.Message, success bool) error {
 			return err
 		}
 		if record.Message.ID != msg.ID {
+			if blocked {
+				return nil
+			}
 			return fmt.Errorf("stale crawl acknowledgment")
+		}
+		if blocked {
+			record.State = "completed"
+			record.Updated = time.Now().UnixNano()
+			data, err := json.Marshal(record)
+			if err != nil {
+				return err
+			}
+			return s.setRecord(txn, key, data)
 		}
 		if msg.LastError != "" && s.policy != nil {
 			raw, _ := json.Marshal(map[string]string{"last_error": msg.LastError})

@@ -491,12 +491,12 @@ func (w *Workspace) executeProtectionPurge(ctx context.Context, i protection.Inc
 						return e
 					}
 					reportPath := a.Config.API.OperationsPath + ".report.sqlite"
-					w.cancelAtlases(reportPath)
+					if e = w.cleanupProtectionAtlases(ctx, reportPath); e != nil {
+						return e
+					}
 					if live == nil {
 						report.Forget(reportPath)
 					}
-					report.ForgetAtlas(reportPath + ".atlas.sqlite")
-					report.ForgetAtlas(reportPath + ".atlas.sqlite" + filteredAtlasSuffix)
 					if _, e = os.Stat(reportPath); e == nil {
 						var store *report.Store
 						owned := false
@@ -546,7 +546,7 @@ func (w *Workspace) executeProtectionPurge(ctx context.Context, i protection.Inc
 					} else if !os.IsNotExist(e) {
 						return e
 					}
-					if e = removeProtectionAtlasArtifacts(reportPath); e != nil {
+					if e = w.cleanupProtectionAtlases(ctx, reportPath); e != nil {
 						return e
 					}
 					if live != nil && s.runID == run.ID {
@@ -741,8 +741,9 @@ func (w *Workspace) refreshProtectionFeed(list protection.List) {
 	}
 }
 
-// Called only after atlas generators have stopped; remove completed and interrupted snapshots.
-func removeProtectionAtlasArtifacts(reportPath string) error {
+// Callers fence publication and stop outdated generators before removing files.
+// A current, protection-filtered snapshot or generator may be preserved.
+func removeProtectionAtlasArtifacts(reportPath string, preserve ...func(string) bool) error {
 	prefix := filepath.Base(reportPath) + ".atlas.sqlite"
 	dir := filepath.Dir(reportPath)
 	f, err := os.Open(dir)
@@ -764,7 +765,14 @@ func removeProtectionAtlasArtifacts(reportPath string) error {
 			if name == prefix || name == prefix+"-wal" || name == prefix+"-shm" ||
 				name == filtered || name == filtered+"-wal" || name == filtered+"-shm" ||
 				(strings.HasPrefix(name, prefix+".") && (strings.HasSuffix(name, ".tmp") || strings.HasSuffix(name, ".tmp-journal"))) {
-				if e := os.Remove(filepath.Join(dir, name)); e != nil && !os.IsNotExist(e) {
+				path := filepath.Join(dir, name)
+				if len(preserve) > 0 && preserve[0](path) {
+					continue
+				}
+				if name == prefix || name == filtered {
+					report.ForgetAtlas(path)
+				}
+				if e := os.Remove(path); e != nil && !os.IsNotExist(e) {
 					return e
 				}
 			}

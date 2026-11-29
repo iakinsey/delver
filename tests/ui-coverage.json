@@ -713,11 +713,13 @@
     },
     {
       "file": "workspace-repeated.spec.js",
-      "title": "repeated boundaries expert roundtrip conflicts and cancellation desktop"
+      "title": "repeated boundaries expert roundtrip conflicts and cancellation desktop",
+      "isolation": "process"
     },
     {
       "file": "workspace-repeated.spec.js",
-      "title": "repeated boundaries expert roundtrip conflicts and cancellation mobile"
+      "title": "repeated boundaries expert roundtrip conflicts and cancellation mobile",
+      "isolation": "process"
     },
     {
       "file": "workspace-repeated.spec.js",
