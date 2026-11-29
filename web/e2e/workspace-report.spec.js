@@ -24,10 +24,12 @@ async function crawl(page, request) {
 }
 async function open(page, record) {
   await page.goto(`${base}/crawls/${record.id}/report`);
-  await expect(page.getByLabel("Run report metrics")).toBeVisible();
+  await expect(
+    page.getByRole("combobox", { name: "Search host" }),
+  ).toBeVisible();
 }
 async function choose(page, host = "crawl-proxy.invalid") {
-  const field = page.getByRole("combobox", { name: "Search hosts" });
+  const field = page.getByRole("combobox", { name: "Search host" });
   await field.fill(host);
   await field.focus();
   await page
@@ -57,11 +59,19 @@ for (const mobile of [false, true])
     expect(report.counts.known).toBeGreaterThan(60);
     expect(report.counts.visited).toBe(report.counts.known);
     expect(report.counts.partial).toBe(false);
+    await page
+      .getByRole("navigation", { name: "Crawl views" })
+      .getByRole("button", { name: "Network", exact: true })
+      .click();
     await expect(page.getByText("URLs visited", { exact: true })).toBeVisible();
     await expect(
       page.getByText("URLs not visited", { exact: true }),
     ).toBeVisible();
     await expect(page.getByText("Requests/s", { exact: true })).toBeVisible();
+    await page
+      .getByRole("navigation", { name: "Crawl views" })
+      .getByRole("button", { name: "Search", exact: true })
+      .click();
     await choose(page);
     const trapFilter = page.getByRole("checkbox", {
       name: "Hide trap-excluded hosts",
@@ -78,7 +88,9 @@ for (const mobile of [false, true])
     expect((await (await unfilteredResponse).json()).success).toBe(true);
     await trapFilter.check();
     await expect(page.getByText(/Size: authority/)).toBeVisible();
-    await expect(page.getByText(/Authority percentile:/)).toBeVisible();
+    await expect(
+      page.getByText(/Neighborhood authority percentile:/),
+    ).toBeVisible();
     await expect(page.getByText(/Graph rendering unavailable/)).toHaveCount(0);
     await page.screenshot({
       path: testInfo.outputPath("report.png"),
@@ -160,6 +172,30 @@ for (const mobile of [false, true])
     await page.keyboard.press("ArrowRight");
     await page.keyboard.press("+");
     await page.keyboard.press("-");
+    // Exercise the zero-size interval produced by view/fullscreen transitions.
+    await page.locator(".report-canvas").evaluate(async (element) => {
+      element.style.display = "none";
+      window.dispatchEvent(new Event("resize"));
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)),
+      );
+      element.style.display = "";
+      window.dispatchEvent(new Event("resize"));
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)),
+      );
+    });
+    await expect
+      .poll(async () =>
+        page
+          .locator(".report-canvas canvas")
+          .first()
+          .evaluate((c) => c.width),
+      )
+      .toBeGreaterThan(100);
+    await expect(page.locator(".report-node-details h2")).toHaveText(
+      "deep-7.test",
+    );
     expect(
       await page.evaluate(
         () => document.documentElement.scrollWidth <= window.innerWidth,
@@ -174,7 +210,7 @@ test("report keyboard search invalid depth stale requests and navigation", async
   test.setTimeout(90000);
   const record = await crawl(page, request);
   await open(page, record);
-  const q = page.getByRole("combobox", { name: "Search hosts" });
+  const q = page.getByRole("combobox", { name: "Search host" });
   await q.focus();
   await expect(page.getByRole("option")).toHaveCount(20);
   await expect(page.getByRole("option").first()).toContainText(
@@ -267,22 +303,26 @@ test("report keyboard search invalid depth stale requests and navigation", async
     .filter({
       has: page.getByRole("heading", { name: "Run history", exact: true }),
     })
-    .getByRole("button", { name: "Reports", exact: true })
+    .getByRole("button", { name: "Search", exact: true })
     .last()
     .click();
   await expect(page).toHaveURL(/run_id=/);
-  await expect(page.getByLabel("Run report metrics")).toBeVisible();
+  await expect(
+    page.getByRole("combobox", { name: "Search host" }),
+  ).toBeVisible();
   await page
     .getByRole("navigation", { name: "Crawl views" })
-    .getByRole("button", { name: "Graph", exact: true })
+    .getByRole("button", { name: "Network", exact: true })
     .click();
   await expect(page).toHaveURL(/\/network\?run_id=/);
   await page
     .getByRole("navigation", { name: "Crawl views" })
-    .getByRole("button", { name: "Reports", exact: true })
+    .getByRole("button", { name: "Search", exact: true })
     .click();
-  await expect(page).toHaveURL(/\/report\?run_id=/);
-  await expect(page.getByLabel("Run report metrics")).toBeVisible();
+  await expect(page).toHaveURL(/\/search\?run_id=/);
+  await expect(
+    page.getByRole("combobox", { name: "Search host" }),
+  ).toBeVisible();
 });
 
 test("report reconnect restart and retained run identity", async ({
@@ -306,15 +346,19 @@ test("report reconnect restart and retained run identity", async ({
   const detail = await api(request, "detail", { crawl_id: record.id });
   expect(detail.runs.length).toBe(1);
   await page.goto(`${base}/crawls/${record.id}/report`);
-  await expect(page.getByLabel("Run report metrics")).toBeVisible();
+  await expect(
+    page.getByRole("combobox", { name: "Search host" }),
+  ).toBeVisible();
   await choose(page, "bridge.test");
   await page.goto(
     `${base}/crawls/${record.id}/report?run_id=${detail.runs[0].id}`,
   );
-  await expect(page.getByLabel("Run report metrics")).toBeVisible();
   await expect(
-    page.getByRole("combobox", { name: "Search hosts" }),
-  ).toHaveValue("");
+    page.getByRole("combobox", { name: "Search host" }),
+  ).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "Search host" })).toHaveValue(
+    "",
+  );
   await expect(
     page.getByRole("region", { name: "Directed host graph", exact: true }),
   ).toHaveCount(0);

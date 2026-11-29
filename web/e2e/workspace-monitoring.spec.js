@@ -244,8 +244,12 @@ test("actual failed queue records can be paged and retried", async ({
     await expect(
       page.getByRole("button", { name: "Retry", exact: true }),
     ).toHaveCount(49, { timeout: 15000 });
+    await page
+      .getByRole("navigation", { name: "Crawl views" })
+      .getByRole("button", { name: "Logs", exact: true })
+      .click();
     await expect(
-      page.getByText("Custom output sink", { exact: true }),
+      page.getByText("Historical records unavailable", { exact: true }),
     ).toBeVisible();
   } finally {
     await cleanup(request, record);

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"github.com/iakinsey/delver/history"
 	"github.com/iakinsey/delver/types"
 	"github.com/iakinsey/delver/types/message"
 	"io"
@@ -48,7 +49,7 @@ func (w *Workspace) recentResults(r *CrawlRecord, runID string) (interface{}, er
 	if path == "" {
 		return map[string]interface{}{"rows": []interface{}{}, "available": false, "run_id": run.ID}, nil
 	}
-	file, err := os.Open(filepath.Clean(path))
+	file, err := history.Open(filepath.Clean(path))
 	if os.IsNotExist(err) {
 		return map[string]interface{}{"rows": []interface{}{}, "available": true, "run_id": run.ID}, nil
 	}

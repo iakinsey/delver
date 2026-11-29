@@ -1,7 +1,7 @@
-import { RepeatedFamilies } from "./repeatedFamilies";
+import HostReport from "./hostReport";
 import CrawlNavigation from "./crawlNavigation";
 import React, { useState, useEffect, useRef, useCallback } from "react";
-import { useHistory, useLocation, useParams } from "react-router-dom";
+import { useLocation, useParams } from "react-router-dom";
 import { apiRequest } from "./crawlApi";
 import { HostGraph } from "./hostGraph";
 import "./workspace.css";
@@ -12,12 +12,9 @@ const call = (action, data, signal) =>
   apiRequest(`crawls/${action}`, data, { signal, timeoutMs: 35000 });
 export default function CrawlReport() {
   const { crawlId } = useParams(),
-    location = useLocation(),
-    history = useHistory();
+    location = useLocation();
   const runId = new URLSearchParams(location.search).get("run_id") || "";
-  const [summary, setSummary] = useState(null),
-    [error, setError] = useState(""),
-    [query, setQuery] = useState(""),
+  const [query, setQuery] = useState(""),
     [matches, setMatches] = useState([]),
     [after, setAfter] = useState(""),
     [active, setActive] = useState(-1),
@@ -39,35 +36,6 @@ export default function CrawlReport() {
     graphVersion = useRef(0),
     searchVersion = useRef(0);
   const data = { crawl_id: crawlId, run_id: runId };
-  useEffect(() => {
-    let live = true,
-      timer;
-    const controller = new AbortController();
-    setSummary(null);
-    setError("");
-    async function poll() {
-      try {
-        const r = await call(
-          "report",
-          { crawl_id: crawlId, run_id: runId },
-          controller.signal,
-        );
-        if (live) {
-          setSummary(r);
-          setError("");
-        }
-      } catch (e) {
-        if (live) setError(e.message);
-      }
-      if (live) timer = setTimeout(poll, 2000);
-    }
-    poll();
-    return () => {
-      live = false;
-      clearTimeout(timer);
-      controller.abort();
-    };
-  }, [crawlId, runId]);
   useEffect(() => {
     if (!open || !suggest) return;
     const controller = new AbortController();
@@ -138,13 +106,14 @@ export default function CrawlReport() {
     };
   }, [host, depth, mode, limits, expanded, hideTraps, refresh, crawlId, runId]);
   useEffect(() => {
-    setQuery("");
-    setHost("");
+    const initialHost = new URLSearchParams(location.search).get("host") || "";
+    setQuery(initialHost);
+    setHost(initialHost);
     setMatches([]);
     setView(null);
     setInspection(null);
     setExpanded([]);
-    setOpen(false);
+    setOpen(!!new URLSearchParams(location.search).get("host"));
     setSuggest(false);
     setGraphError("");
     setBusy(false);
@@ -152,6 +121,12 @@ export default function CrawlReport() {
   const pick = useCallback((n) => setInspection(n), []),
     renderError = useCallback((message) => setGraphError(message), []);
   function choose(name) {
+    try {
+      name = new URL(name.includes("://") ? name : `http://${name}`).hostname
+        .replace(/\.$/, "")
+        .toLowerCase();
+    } catch {}
+    setView(null);
     setHost(name);
     setQuery(name);
     setSuggest(false);
@@ -187,61 +162,9 @@ export default function CrawlReport() {
   return (
     <main className="crawl-workspace crawl-report">
       <header className="crawl-heading">
-        <h1>Reports</h1>
-        <CrawlNavigation crawlId={crawlId} active="Reports" />
+        <h1>Search</h1>
+        <CrawlNavigation crawlId={crawlId} active="Search" />
       </header>
-      <button
-        onClick={() =>
-          history.push(`/crawls/${crawlId}/network${location.search}`)
-        }
-      >
-        Interactive network
-      </button>
-      {error && (
-        <p role="alert" className="crawl-error">
-          {error}
-        </p>
-      )}
-      {!summary && !error && <p role="status">Loading…</p>}
-      {summary && (
-        <>
-          <div className="report-cards" aria-label="Run report metrics">
-            <div>
-              <strong>{number(summary.requests_per_second)}</strong>
-              <span>Requests/s</span>
-              <small>
-                {summary.rate_basis === "average"
-                  ? "Average over running time"
-                  : "Completed fetch attempts · 60s"}
-              </small>
-            </div>
-            <div>
-              <strong>{number(summary.counts.visited)}</strong>
-              <span>URLs visited</span>
-              <small>Unique URLs with an HTTP response</small>
-            </div>
-            <div>
-              <strong>{number(summary.counts.not_visited)}</strong>
-              <span>URLs not visited</span>
-              <small>Discovered URLs without an HTTP response</small>
-            </div>
-          </div>
-          {summary.backfill_error && (
-            <p role="alert" className="crawl-error">
-              {summary.backfill_error}
-            </p>
-          )}
-          {summary.counts.partial && (
-            <p className="report-coverage">
-              Partial history
-              {summary.backfill_pending ? " · Backfill running" : ""}
-            </p>
-          )}
-          <p className="report-run">
-            Run: {summary.run_id} · {summary.state}
-          </p>
-        </>
-      )}
       <section
         className="crawl-panel report-explorer"
         ref={explorer}
@@ -249,10 +172,10 @@ export default function CrawlReport() {
       >
         <div className="report-search-row">
           <label className="report-search">
-            Search hosts
+            Search host
             <input
               role="combobox"
-              aria-label="Search hosts"
+              aria-label="Search host"
               aria-expanded={suggest && matches.length > 0}
               aria-controls="report-host-matches"
               aria-autocomplete="list"
@@ -276,8 +199,8 @@ export default function CrawlReport() {
                 } else if (e.key === "ArrowUp") {
                   setActive((i) => Math.max(i - 1, 0));
                   e.preventDefault();
-                } else if (e.key === "Enter" && matches.length) {
-                  choose(matches[Math.max(0, active)].name);
+                } else if (e.key === "Enter" && query.trim()) {
+                  choose(active >= 0 ? matches[active].name : query.trim());
                   e.preventDefault();
                 } else if (e.key === "Escape") {
                   setSuggest(false);
@@ -331,6 +254,17 @@ export default function CrawlReport() {
         )}
         {open && host && (
           <>
+            <HostReport
+              key={`${crawlId}:${runId}:${host}`}
+              crawlId={crawlId}
+              runId={runId}
+              host={host}
+              importance={
+                !busy ? view?.nodes?.find((n) => n.selected && !n.group) : null
+              }
+              graphRevision={view?.revision}
+            />
+
             <div className="report-toolbar">
               <span>{host}</span>
               <button
@@ -485,7 +419,7 @@ export default function CrawlReport() {
                       ) : (
                         <>
                           <p>
-                            Authority percentile:{" "}
+                            Neighborhood authority percentile:{" "}
                             {number(inspection.percentile)} · Incoming:{" "}
                             {inspection.incoming} · Outgoing:{" "}
                             {inspection.outgoing} · Other communities:{" "}
@@ -531,7 +465,6 @@ export default function CrawlReport() {
           </p>
         )}
       </section>
-      <RepeatedFamilies crawlId={crawlId} runId={runId} />
     </main>
   );
 }

@@ -34,6 +34,9 @@ func decodeParameters(raw json.RawMessage, target interface{}) error {
 	return decoder.Decode(target)
 }
 func validateParameters(app config.Application, resources map[string]config.Resource) error {
+	if _, e := prepareContentPolicyLocked(app); e != nil {
+		return e
+	}
 	if e := validateRepeatedPages(app); e != nil {
 		return e
 	}
@@ -289,6 +292,9 @@ func validateParameters(app config.Application, resources map[string]config.Reso
 		}
 		switch params := target.(type) {
 		case *worker.JSONLParams:
+			if e := params.History.Resolve(); e != nil {
+				return fmt.Errorf("worker %s: %w", w.Name, e)
+			}
 			if params.Path == "" {
 				return fmt.Errorf("worker %s requires output path", w.Name)
 			}

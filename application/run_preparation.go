@@ -91,7 +91,11 @@ func prepareApplication(app config.Application) (config.Application, error) {
 			app.Resources[i].Parameters, _ = json.Marshal(fields)
 		}
 	}
-	return app, Validate(app)
+	prepared, err := prepareContentPolicy(app)
+	if err != nil {
+		return app, err
+	}
+	return prepared, Validate(prepared)
 }
 
 // Workspace previews and saves apply the same protection bounds as startup.
@@ -101,5 +105,9 @@ func (w *Workspace) compileCrawl(root, runID string, d CrawlDefinition) (config.
 		return app, e
 	}
 	app.Config.HTTPClient.Protection = w.protection
-	return app, Validate(app)
+	prepared, err := prepareContentPolicy(app)
+	if err != nil {
+		return app, err
+	}
+	return prepared, Validate(prepared)
 }

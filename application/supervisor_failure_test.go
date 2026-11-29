@@ -46,8 +46,8 @@ func TestFailedActivationRestoresRunningConfiguration(t *testing.T) {
 func TestStatusRemainsAvailableDuringStartupAndShutdown(t *testing.T) {
 	s := testSupervisor(t)
 	entered, release := make(chan struct{}), make(chan struct{})
-	RegisterResource("slow_fixture", func(json.RawMessage) (interface{}, error) { close(entered); <-release; return struct{}{}, nil })
-	defer RegisterResource("slow_fixture", nil)
+	RegisterResource("slow_fixture", func(json.RawMessage) (interface{}, error) { close(entered); <-release; return struct{}{}, nil }, ContentMetadataOnly)
+	defer RegisterResource("slow_fixture", nil, ContentMetadataOnly)
 	s.state.Active.Resources = []config.Resource{{Name: "slow", Type: "slow_fixture", Parameters: json.RawMessage(`{}`)}}
 	started := make(chan error, 1)
 	go func() { started <- s.Execute(context.Background(), "start", "", "") }()
@@ -113,8 +113,8 @@ func TestShutdownTimeoutRetainsOwnershipUntilCleanup(t *testing.T) {
 	release := make(chan struct{})
 	RegisterWorker("shutdown_fixture", func(json.RawMessage, map[string]interface{}) (worker.Worker, error) {
 		return &shutdownFixture{release}, nil
-	})
-	defer RegisterWorker("shutdown_fixture", nil)
+	}, ContentMetadataOnly)
+	defer RegisterWorker("shutdown_fixture", nil, ContentMetadataOnly)
 	app.Resources = []config.Resource{{Name: "in", Type: "channel_queue"}, {Name: "out", Type: "channel_queue"}}
 	app.Workers = []config.Worker{{Name: "blocked", Type: "shutdown_fixture", Inbox: "in", Outbox: "out", Count: 1}}
 	s, err := NewSupervisor(context.Background(), app)
@@ -145,8 +145,8 @@ func TestCloseDuringCommandWaitsForConstructionCleanup(t *testing.T) {
 	s := testSupervisor(t)
 	s.state.Active.Config.ShutdownTimeout = 100 * time.Millisecond
 	entered, release := make(chan struct{}), make(chan struct{})
-	RegisterResource("close_fixture", func(json.RawMessage) (interface{}, error) { close(entered); <-release; return struct{}{}, nil })
-	defer RegisterResource("close_fixture", nil)
+	RegisterResource("close_fixture", func(json.RawMessage) (interface{}, error) { close(entered); <-release; return struct{}{}, nil }, ContentMetadataOnly)
+	defer RegisterResource("close_fixture", nil, ContentMetadataOnly)
 	s.state.Active.Resources = []config.Resource{{Name: "slow", Type: "close_fixture", Parameters: json.RawMessage(`{}`)}}
 	started := make(chan error, 1)
 	go func() { started <- s.Execute(context.Background(), "start", "", "") }()
@@ -178,8 +178,8 @@ type closeErrorResource struct{}
 func (closeErrorResource) Close() error { return fmt.Errorf("injected close failure") }
 func TestResourceCloseFailureIsReported(t *testing.T) {
 	s := testSupervisor(t)
-	RegisterResource("close_error_fixture", func(json.RawMessage) (interface{}, error) { return closeErrorResource{}, nil })
-	defer RegisterResource("close_error_fixture", nil)
+	RegisterResource("close_error_fixture", func(json.RawMessage) (interface{}, error) { return closeErrorResource{}, nil }, ContentMetadataOnly)
+	defer RegisterResource("close_error_fixture", nil, ContentMetadataOnly)
 	s.state.Active.Resources = []config.Resource{{Name: "failure", Type: "close_error_fixture", Parameters: json.RawMessage(`{}`)}}
 	require.Equal(t, "completed", runCommand(t, s, "start", "start").State)
 	op := runCommand(t, s, "stop", "stop")
@@ -205,8 +205,8 @@ func serviceStartupFailure(t *testing.T, explicit bool) {
 	require.NoError(t, err)
 	app.Config.API.Address = listener.Addr().String()
 	listener.Close()
-	RegisterResource("startup_failure_fixture", func(json.RawMessage) (interface{}, error) { return nil, fmt.Errorf("injected startup failure") }, ProtectionMetadataOnly)
-	defer RegisterResource("startup_failure_fixture", nil)
+	RegisterResource("startup_failure_fixture", func(json.RawMessage) (interface{}, error) { return nil, fmt.Errorf("injected startup failure") }, ProtectionMetadataOnly, ContentMetadataOnly)
+	defer RegisterResource("startup_failure_fixture", nil, ContentMetadataOnly)
 	app.Resources = []config.Resource{{Name: "failure", Type: "startup_failure_fixture", Parameters: json.RawMessage(`{}`)}}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -291,8 +291,8 @@ func TestStartupDeadlineIsIndependentOfShutdownDeadline(t *testing.T) {
 	s.state.Active.Config.ShutdownTimeout = 10 * time.Millisecond
 	s.startupTimeout = time.Second
 	entered, release := make(chan struct{}), make(chan struct{})
-	RegisterResource("startup_deadline_fixture", func(json.RawMessage) (interface{}, error) { close(entered); <-release; return struct{}{}, nil })
-	defer RegisterResource("startup_deadline_fixture", nil)
+	RegisterResource("startup_deadline_fixture", func(json.RawMessage) (interface{}, error) { close(entered); <-release; return struct{}{}, nil }, ContentMetadataOnly)
+	defer RegisterResource("startup_deadline_fixture", nil, ContentMetadataOnly)
 	s.state.Active.Resources = []config.Resource{{Name: "slow", Type: "startup_deadline_fixture", Parameters: json.RawMessage(`{}`)}}
 	result := make(chan error, 1)
 	go func() { result <- s.Execute(context.Background(), "start", "", "") }()
@@ -309,8 +309,8 @@ func TestExplicitStartupDeadlineStillExpires(t *testing.T) {
 	s := testSupervisor(t)
 	s.startupTimeout = 30 * time.Millisecond
 	entered, release := make(chan struct{}), make(chan struct{})
-	RegisterResource("startup_expires_fixture", func(json.RawMessage) (interface{}, error) { close(entered); <-release; return struct{}{}, nil })
-	defer RegisterResource("startup_expires_fixture", nil)
+	RegisterResource("startup_expires_fixture", func(json.RawMessage) (interface{}, error) { close(entered); <-release; return struct{}{}, nil }, ContentMetadataOnly)
+	defer RegisterResource("startup_expires_fixture", nil, ContentMetadataOnly)
 	s.state.Active.Resources = []config.Resource{{Name: "slow", Type: "startup_expires_fixture", Parameters: json.RawMessage(`{}`)}}
 	result := make(chan error, 1)
 	go func() { result <- s.Execute(context.Background(), "start", "", "") }()

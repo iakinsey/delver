@@ -1,72 +1,108 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
+	"github.com/iakinsey/delver/content"
+	"github.com/iakinsey/delver/history"
 	"github.com/iakinsey/delver/protection"
+	"github.com/iakinsey/delver/repetition"
 	"github.com/iakinsey/delver/types"
-	"os"
-	"path/filepath"
 	"sync"
 )
 
 type JSONLParams struct {
-	Path string `json:"path"`
+	Path    string          `json:"path"`
+	History history.Options `json:"history"`
 }
 type jsonlWorker struct {
-	closed bool
-	mu     sync.Mutex
-	file   *os.File
+	bodyFields []string
+	retainText bool
+	repeated   *repetition.Settings
+	closed     bool
+	mu         sync.Mutex
+	writer     *history.Writer
+	options    history.Options
 }
 
 func NewJSONLWorker(params JSONLParams) (Worker, error) {
-	if err := os.MkdirAll(filepath.Dir(params.Path), 0755); err != nil {
-		return nil, err
+	w, e := history.NewWriter(params.Path, params.History)
+	if e != nil {
+		return nil, e
 	}
-	if info, e := os.Lstat(params.Path); e == nil && !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("results destination is not a regular file")
-	}
-	f, err := os.OpenFile(params.Path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if err != nil {
-		return nil, err
-	}
-	return &jsonlWorker{file: f}, nil
+	return &jsonlWorker{writer: w, options: params.History}, nil
 }
 func (s *jsonlWorker) OnMessage(msg types.Message) (interface{}, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := json.NewEncoder(s.file).Encode(msg); err != nil {
-		return nil, err
+	settings := repetition.Default()
+	if s.repeated != nil {
+		settings = *s.repeated
 	}
-	return nil, s.file.Sync()
+	prepared, e := content.Message(msg, settings, nil, s.retainText, s.bodyFields...)
+	if e != nil {
+		return nil, e
+	}
+	raw, e := json.Marshal(prepared)
+	if e != nil {
+		return nil, e
+	}
+	return nil, s.writer.Append(append(raw, '\n'))
 }
 func (s *jsonlWorker) OnComplete() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.closed {
-		s.file.Close()
+		s.writer.Close()
 		s.closed = true
 	}
 }
 
-func (s *jsonlWorker) PurgeMatching(ctx context.Context, match func(string) bool) error {
+func (s *jsonlWorker) RefreshHistory() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	path := s.file.Name()
 	if s.closed {
-		return protection.RewriteJSONL(ctx, path, match)
+		return nil
 	}
-	if e := s.file.Sync(); e != nil {
-		return e
+	return s.writer.Refresh()
+}
+
+func (s *jsonlWorker) PurgeMatching(ctx context.Context, match func(string) bool) error {
+	s.mu.Lock()
+	path := s.writer.Path()
+	s.mu.Unlock()
+	var last int64
+	err := history.RewriteLive(ctx, path, func(line []byte) ([]byte, bool, error) {
+		clean, changed, e := protection.SanitizeJSON(line, match)
+		if e != nil {
+			return nil, false, e
+		}
+		if clean == nil {
+			return nil, changed, nil
+		}
+		return append(bytes.TrimSpace(clean), '\n'), changed, nil
+	}, func(n int64) { protection.CleanupScanned(ctx, n-last); last = n })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed {
+		err = errors.Join(err, s.writer.Refresh())
 	}
-	if e := protection.RewriteJSONL(ctx, path, match); e != nil {
-		return e
+	return err
+}
+
+func (s *jsonlWorker) ConvertHistory(ctx context.Context, options history.Options, progress func(int64)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return history.Convert(ctx, s.writer.Path(), options, progress)
 	}
-	if e := s.file.Close(); e != nil {
-		return e
-	}
-	var e error
-	s.file, e = os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
-	return e
+	return s.writer.Convert(ctx, options, progress)
+}
+
+func (s *jsonlWorker) SetContentPolicy(retain bool, settings *repetition.Settings, fields ...string) {
+	s.bodyFields = append([]string{}, fields...)
+	s.retainText = retain
+	s.repeated = settings
 }

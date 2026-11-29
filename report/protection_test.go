@@ -103,3 +103,36 @@ func TestCanonicalHostMigrationResumesFromDurableSeekCursor(t *testing.T) {
 		t.Fatal(identity)
 	}
 }
+
+func TestRelatedReviewIncludesCanonicalSubdomainsAndIncomingLinks(t *testing.T) {
+	s, e := Open(filepath.Join(t.TempDir(), "report.sqlite"), false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	e = s.Discover(ctx, []URL{{URI: "http://a.root.test/", Origin: "http://first.test/"}, {URI: "http://out.test/", Origin: "http://b.root.test/"}, {URI: "http://first.test/", Origin: "http://second.test/"}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	sites, revision, partial, e := s.RelatedProtectionSites(ctx, "root.test", 2, 100)
+	if e != nil {
+		t.Fatal(e)
+	}
+	seen := map[string]bool{}
+	for _, site := range sites {
+		seen[site] = true
+	}
+	for _, site := range []string{"root.test", "first.test", "second.test", "out.test"} {
+		if !seen[site] {
+			t.Fatal("missing", site, sites)
+		}
+	}
+	if revision == 0 || partial {
+		t.Fatal(revision, partial)
+	}
+	sites, _, partial, e = s.RelatedProtectionSites(ctx, "root.test", 3, 2)
+	if e != nil || !partial || len(sites) != 2 {
+		t.Fatal(sites, partial, e)
+	}
+}

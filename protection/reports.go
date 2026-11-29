@@ -6,6 +6,10 @@ import (
 )
 
 func copyIncident(i Incident, offset, limit int) Incident {
+	if i.Cleanup != nil {
+		copy := *i.Cleanup
+		i.Cleanup = &copy
+	}
 	i.Entries = nil
 	i.TargetCount = len(i.Targets)
 	if offset > len(i.Targets) {
@@ -24,6 +28,7 @@ func (p *Policy) PublicSnapshot() State {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	s := p.state
+	s.RecoveryCopies = append([]RecoveryCopy{}, s.RecoveryCopies...)
 	if p.storeError != nil {
 		s.Health = ErrUnavailable.Error()
 	}
@@ -33,7 +38,7 @@ func (p *Policy) PublicSnapshot() State {
 		s.Lists[n].Entries = nil
 		s.Lists[n].Text = ""
 	}
-	s.Rules = append([]Rule{}, s.Rules...)
+	s.Rules = cloneRules(s.Rules)
 	s.Incidents = []Incident{}
 	for n := len(p.state.Incidents) - 1; n >= 0 && len(s.Incidents) < 100; n-- {
 		s.Incidents = append(s.Incidents, copyIncident(p.state.Incidents[n], 0, 0))
@@ -71,7 +76,7 @@ func (p *Policy) HasUnfinished() bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	for _, i := range p.state.Incidents {
-		if i.State != "completed" && i.State != "cancelled" {
+		if i.Kind != "review" && i.State != "completed" && i.State != "cancelled" && i.State != "waiting_for_recovery" {
 			return true
 		}
 	}
@@ -106,9 +111,10 @@ func (p *Policy) Configuration() State {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	s := p.state
+	s.RecoveryCopies = append([]RecoveryCopy{}, s.RecoveryCopies...)
 	s.Incidents = nil
 	s.Lists = append([]List{}, s.Lists...)
-	s.Rules = append([]Rule{}, s.Rules...)
+	s.Rules = cloneRules(s.Rules)
 	return s
 }
 
@@ -121,4 +127,22 @@ func (p *Policy) NeedsGraph(crawlID string) bool {
 		}
 	}
 	return false
+}
+
+// CleanupFailure distinguishes operator-retry failures from work still running.
+func (p *Policy) CleanupFailure() error {
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.storeError != nil {
+		return ErrUnavailable
+	}
+	for _, i := range p.state.Incidents {
+		if i.State == "failed" {
+			return fmt.Errorf("protection cleanup failed for incident %s; retry cleanup before resuming", i.ID)
+		}
+	}
+	return nil
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"github.com/iakinsey/delver/flow"
 	"github.com/iakinsey/delver/protection"
+	"github.com/iakinsey/delver/repetition"
 	"github.com/iakinsey/delver/report"
 	"github.com/iakinsey/delver/trap"
 	"io/fs"
@@ -104,13 +105,16 @@ type WorkersConfig struct {
 }
 
 type Config struct {
-	Traps           *trap.Settings `json:"traps,omitempty"`
-	Fetch           *flow.Policy   `json:"fetch,omitempty"`
-	RuntimeCrawlID  string         `json:"-"`
-	RuntimeRunID    string         `json:"-"`
-	ShutdownTimeout time.Duration  `json:"shutdown_timeout"`
-	Workers         WorkersConfig  `json:"workers"`
-	Metrics         MetricsConfig  `json:"metrics"`
+	ContentBodyFields []string             `json:"-"`
+	RetainTextContent bool                 `json:"retain_text_content"`
+	RepeatedPages     *repetition.Settings `json:"repeated_pages,omitempty"`
+	Traps             *trap.Settings       `json:"traps,omitempty"`
+	Fetch             *flow.Policy         `json:"fetch,omitempty"`
+	RuntimeCrawlID    string               `json:"-"`
+	RuntimeRunID      string               `json:"-"`
+	ShutdownTimeout   time.Duration        `json:"shutdown_timeout"`
+	Workers           WorkersConfig        `json:"workers"`
+	Metrics           MetricsConfig        `json:"metrics"`
 	// TODO maybe this should be in the workers/resources mapping instead?
 	DefaultSaveInterval time.Duration       `json:"default_save_interval"`
 	CountriesPath       string              `json:"countries_path"`

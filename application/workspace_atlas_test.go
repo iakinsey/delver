@@ -3,6 +3,7 @@ package application
 import (
 	"context"
 	"fmt"
+	"github.com/iakinsey/delver/config"
 	"github.com/stretchr/testify/require"
 	"net/http"
 	"net/http/httptest"
@@ -95,4 +96,49 @@ func TestWorkspaceAtlasLifecycleAndStoredSnapshot(t *testing.T) {
 	w.mu.Unlock()
 	require.Zero(t, remaining)
 
+}
+
+func TestAtlasSavedRunPathDoesNotCompileConfiguration(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "run")
+	for _, legacy := range []bool{false, true} {
+		run := CrawlRun{ID: "run", Definition: DefaultCrawlDefinition(), Legacy: legacy}
+		prepared, err := prepareRunPipeline(root, run)
+		require.NoError(t, err)
+		require.Equal(t, prepared.Config.API.OperationsPath+".report.sqlite", savedRunReportPath(root, run))
+		custom := config.Application{}
+		custom.Config.API.OperationsPath = filepath.Join(root, "custom-state.json")
+		run.Expert = &custom
+		// Even unsupported historical worker definitions can read a stored snapshot.
+		require.Equal(t, custom.Config.API.OperationsPath+".report.sqlite", savedRunReportPath(root, run))
+	}
+}
+
+func TestWorkspaceAtlasReadsDoNotPrepareHistoricalWorkers(t *testing.T) {
+	w, err := NewWorkspace(context.Background(), Options{DataDirectory: t.TempDir()})
+	require.NoError(t, err)
+	defer w.Close()
+	d := DefaultCrawlDefinition()
+	d.Seeds = []string{"http://fixture.invalid/"}
+	created := createWorkspaceCrawl(t, w, d)
+	id := created["id"].(string)
+	w.mu.Lock()
+	record := w.records[id]
+	invalid := d
+	invalid.Seeds = []string{"not a URL"}
+	record.Runs = []CrawlRun{{ID: "historical", Definition: invalid, State: "stopped"}}
+	w.mu.Unlock()
+	// Configuration may no longer compile under the current worker registry;
+	// reading existing graph status still needs only the stored run's path.
+	result := workspaceCall(t, w, "atlas_status", map[string]interface{}{"crawl_id": id, "run_id": "historical"}).(map[string]interface{})
+	require.Nil(t, result["snapshot"])
+	custom := config.Application{}
+	custom.Config.API.OperationsPath = filepath.Join(t.TempDir(), "legacy-state")
+	w.mu.Lock()
+	record.Runs[0].Expert = &custom
+	record.Runs[0].Legacy = true
+	w.mu.Unlock()
+	result = workspaceCall(t, w, "atlas_status", map[string]interface{}{"crawl_id": id, "run_id": "historical"}).(map[string]interface{})
+	require.Nil(t, result["snapshot"])
+	_, err = w.HandleCrawls(context.Background(), "atlas_status", []byte(`{"crawl_id":"`+id+`","run_id":"missing"}`))
+	require.Error(t, err)
 }

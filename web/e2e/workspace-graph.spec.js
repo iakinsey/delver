@@ -69,6 +69,10 @@ for (const scope of scopes)
         );
         expect(denied.error).toMatch(/robots disallows/);
         expect(denied.http_status).not.toBe(200);
+        await page
+          .getByRole("navigation", { name: "Crawl views" })
+          .getByRole("button", { name: "Logs", exact: true })
+          .click();
         await expect(
           page.getByRole("table").filter({
             has: page.getByRole("columnheader", {

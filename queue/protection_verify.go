@@ -25,8 +25,6 @@ func verifyPayload(raw []byte, match func(string) bool) error {
 	return nil
 }
 func (s *fileQueue) VerifyNoMatches(ctx context.Context, match func(string) bool) error {
-	s.putLock.Lock()
-	defer s.putLock.Unlock()
 	for _, root := range []string{s.path, s.dlqPath} {
 		if root == "" {
 			continue
@@ -52,23 +50,27 @@ func (s *fileQueue) VerifyNoMatches(ctx context.Context, match func(string) bool
 					dir.Close()
 					return fmt.Errorf("unsupported queue file prevents verification")
 				}
-				raw, x := os.ReadFile(filepath.Join(root, entry.Name()))
-				if os.IsNotExist(x) {
-					continue
-				}
-				if x != nil {
-					dir.Close()
-					return x
-				}
-				if !json.Valid(raw) {
-					dir.Close()
-					return fmt.Errorf("invalid queue record prevents verification")
-				}
-				if e = verifyPayload(raw, match); e != nil {
+				e = func() error {
+					s.putLock.Lock()
+					defer s.putLock.Unlock()
+					raw, x := os.ReadFile(filepath.Join(root, entry.Name()))
+					if os.IsNotExist(x) {
+						return nil
+					}
+					if x != nil {
+						return x
+					}
+					if !json.Valid(raw) {
+						return fmt.Errorf("invalid queue record prevents verification")
+					}
+					return verifyPayload(raw, match)
+				}()
+				if e != nil {
 					dir.Close()
 					return e
 				}
 			}
+			protection.CleanupScanned(ctx, int64(len(entries)))
 			if readErr != nil {
 				dir.Close()
 				if readErr != io.EOF {
@@ -81,17 +83,36 @@ func (s *fileQueue) VerifyNoMatches(ctx context.Context, match func(string) bool
 	return nil
 }
 func (s *crawlQueue) VerifyNoMatches(ctx context.Context, match func(string) bool) error {
-	return s.db.View(func(tx *badger.Txn) error {
-		it := tx.NewIterator(badger.DefaultIteratorOptions)
-		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
-			if e := ctx.Err(); e != nil {
-				return e
+	var cursor []byte
+	for {
+		n := 0
+		err := s.db.View(func(tx *badger.Txn) error {
+			options := badger.DefaultIteratorOptions
+			options.PrefetchValues = false
+			it := tx.NewIterator(options)
+			defer it.Close()
+			start := append([]byte{}, cursor...)
+			if len(start) > 0 {
+				start = append(start, 0)
 			}
-			if e := it.Item().Value(func(raw []byte) error { return verifyPayload(raw, match) }); e != nil {
-				return e
+			for it.Seek(start); it.Valid() && n < 128; it.Next() {
+				if e := ctx.Err(); e != nil {
+					return e
+				}
+				cursor = it.Item().KeyCopy(cursor[:0])
+				n++
+				if e := it.Item().Value(func(raw []byte) error { return verifyPayload(raw, match) }); e != nil {
+					return e
+				}
 			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-		return nil
-	})
+		protection.CleanupScanned(ctx, int64(n))
+		if n < 128 {
+			return nil
+		}
+	}
 }

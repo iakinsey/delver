@@ -42,13 +42,14 @@ for (const mobile of [false, true])
     });
     await page.goto(`${base}/crawls/${record.id}/report`);
     await page
-      .getByRole("button", { name: "Interactive network", exact: true })
+      .getByRole("navigation", { name: "Crawl views" })
+      .getByRole("button", { name: "Network", exact: true })
       .click();
     await expect(page).toHaveURL(/\/network$/);
     for (const [label, suffix] of [
       ["Crawl", ""],
-      ["Reports", "/report"],
-      ["Graph", "/network"],
+      ["Search", "/search"],
+      ["Network", "/network"],
     ]) {
       await page
         .getByRole("navigation", { name: "Crawl views" })
@@ -59,7 +60,7 @@ for (const mobile of [false, true])
         page
           .getByRole("navigation", { name: "Crawl views" })
           .getByRole("button"),
-      ).toHaveText(["Crawl", "Reports", "Graph"]);
+      ).toHaveText(["Crawl", "Search", "Network", "Logs"]);
       await expect(
         page.getByRole("button", {
           name: "Workspace configuration",
@@ -181,7 +182,39 @@ for (const mobile of [false, true])
     await page
       .getByRole("button", { name: "Center host", exact: true })
       .click();
+    // Delay real backend tile responses while dragging: camera updates must
+    // retain needed downloads instead of aborting and fetching them again.
+    await page.waitForTimeout(500);
+    const tileRequests = [];
+    const delayedTiles = async (route) => {
+      tileRequests.push(route.request().postDataJSON());
+      const response = await route.fetch();
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      await route.fulfill({ response });
+    };
+    await page.route("**/crawls/atlas_tile", delayedTiles);
     await page.getByRole("button", { name: "Zoom in", exact: true }).click();
+    await page.getByRole("button", { name: "Zoom in", exact: true }).click();
+    await page.waitForTimeout(150);
+    const dragBox = await canvas.boundingBox();
+    await page.mouse.move(dragBox.x + 100, dragBox.y + 100);
+    await page.mouse.down();
+    for (let i = 1; i <= 10; i++) {
+      await page.mouse.move(dragBox.x + 100 + i * 0.1, dragBox.y + 100);
+      await page.waitForTimeout(120);
+    }
+    await page.mouse.up();
+    await page.waitForTimeout(3500);
+    expect(tileRequests.length).toBeGreaterThan(0);
+    const tileKeys = tileRequests.map((r) =>
+      [r.snapshot, r.z, r.x, r.y, r.selected_host].join(":"),
+    );
+    expect(new Set(tileKeys).size).toBe(tileKeys.length);
+    await testInfo.attach("camera-tile-requests", {
+      body: JSON.stringify(tileRequests),
+      contentType: "application/json",
+    });
+    await page.unroute("**/crawls/atlas_tile", delayedTiles);
     await page.getByRole("button", { name: "Zoom out", exact: true }).click();
     await canvas.focus();
     await page.keyboard.press("ArrowRight");
@@ -264,8 +297,8 @@ for (const mobile of [false, true])
         () => document.documentElement.scrollWidth <= window.innerWidth,
       ),
     ).toBe(true);
-    await page.getByRole("button", { name: "Reports", exact: true }).click();
-    await expect(page).toHaveURL(/\/report$/);
+    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await expect(page).toHaveURL(/\/search$/);
     expect(errors).toEqual([]);
   });
 
@@ -541,7 +574,7 @@ for (const mobile of [false, true]) {
     });
     await page
       .getByRole("navigation", { name: "Crawl views" })
-      .getByRole("button", { name: "Graph", exact: true })
+      .getByRole("button", { name: "Network", exact: true })
       .click();
     await page.getByText("Generation parameters", { exact: true }).click();
     for (const name of [

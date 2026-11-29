@@ -23,24 +23,36 @@ func RegisterResourceWithRuntime(name string, factory RuntimeResourceFactory, ca
 	registryMutex.Lock()
 	defer registryMutex.Unlock()
 	if factory == nil {
+		delete(resourceNeedsText, name)
+		delete(resourceContent, name)
 		delete(resourceFactories, name)
 		delete(resourceProtection, name)
 		delete(resourceProtectionCleaners, name)
+		delete(resourceConcurrentCleanup, name)
 	} else {
+		resourceContent[name] = declaredContent(capabilities)
+		resourceNeedsText[name] = requiresContentText(capabilities)
 		resourceFactories[name] = factory
 		resourceProtection[name], resourceProtectionCleaners[name] = declaredProtection(capabilities)
+		resourceConcurrentCleanup[name] = declaredConcurrentCleanup(capabilities)
 	}
 }
 func RegisterWorkerWithRuntime(name string, factory RuntimeWorkerFactory, capabilities ...ProtectionCapability) {
 	registryMutex.Lock()
 	defer registryMutex.Unlock()
 	if factory == nil {
+		delete(workerNeedsText, name)
+		delete(workerContent, name)
 		delete(workerFactories, name)
 		delete(workerProtection, name)
 		delete(workerProtectionCleaners, name)
+		delete(workerConcurrentCleanup, name)
 	} else {
+		workerContent[name] = declaredContent(capabilities)
+		workerNeedsText[name] = requiresContentText(capabilities)
 		workerFactories[name] = factory
 		workerProtection[name], workerProtectionCleaners[name] = declaredProtection(capabilities)
+		workerConcurrentCleanup[name] = declaredConcurrentCleanup(capabilities)
 	}
 }
 func (p *preparedApplication) dependencies() RuntimeDependencies {

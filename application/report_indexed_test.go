@@ -62,6 +62,9 @@ func TestReportIndexedHistoryScopeScrollAndReceipts(t *testing.T) {
 	require.EqualValues(t, 1, counts.Edges)
 	require.EqualValues(t, 2, requests.Load())
 	require.EqualValues(t, 1, released.Load())
+	records, err := s.Records(context.Background(), report.RecordQuery{})
+	require.NoError(t, err)
+	require.Len(t, records, 2)
 	// Replaying indexed history is idempotent even after a process interruption.
 	requests.Store(0)
 	require.NoError(t, w.importIndexed(s, server.URL, "crawl", run))
@@ -127,7 +130,7 @@ func TestLiveReportIndexedHistory(t *testing.T) {
 		if i%3 == 0 {
 			status = 0
 		}
-		call(http.MethodPut, "/composite/_doc/"+id, map[string]interface{}{"uri": fmt.Sprintf("https://live%d.test/", i), "origin": "https://source.test/", "http_code": status, "delver_crawl_id": owner, "delver_run_id": run})
+		call(http.MethodPut, "/composite/_doc/"+id, map[string]interface{}{"uri": fmt.Sprintf("https://live%d.test/", i), "origin": "https://source.test/", "http_code": status, "delver_crawl_id": owner, "delver_run_id": run, "request_id": id, "timestamp": i + 100, "features": map[string]interface{}{"title": "Indexed fixture"}})
 	}
 	call(http.MethodPost, "/composite/_refresh", nil)
 	s, e := report.Open(filepath.Join(t.TempDir(), "report.sqlite"), true)
@@ -141,8 +144,42 @@ func TestLiveReportIndexedHistory(t *testing.T) {
 	require.EqualValues(t, 46, counts.Visited)
 	require.EqualValues(t, 24, counts.NotVisited)
 	require.EqualValues(t, 70, counts.Edges)
+	records, err := s.Records(context.Background(), report.RecordQuery{Text: "Indexed fixture", Limit: 100})
+	require.NoError(t, err)
+	require.Len(t, records, 70)
 	require.NoError(t, w.importIndexed(s, address, crawlID, CrawlRun{ID: runID, Definition: DefaultCrawlDefinition()}))
 	after, e := s.Counts(context.Background())
 	require.NoError(t, e)
 	require.Equal(t, counts, after)
+}
+
+func TestIndexedReassessmentRequestsStoredTextAndReleasesCancelledCursor(t *testing.T) {
+	var released atomic.Bool
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			released.Store(true)
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		raw, e := io.ReadAll(r.Body)
+		require.NoError(t, e)
+		require.Contains(t, string(raw), `"features.text"`)
+		require.Contains(t, string(raw), `"delver_crawl_id":"crawl-fixture"`)
+		require.Contains(t, string(raw), `"delver_run_id":"run-fixture"`)
+		_, _ = w.Write([]byte(`{"_scroll_id":"cursor","hits":{"hits":[{"_id":"delivery","_source":{"uri":"http://fixture.test/","effective_uri":"http://fixture.test/","success":true,"features":{"text":"synthetic observation","title":"Fixture"}}}]}}`))
+	}))
+	defer server.Close()
+	calls := 0
+	e := walkIndexed(ctx, server.URL, "crawl-fixture", "run-fixture", true, func(hits []indexedAnalysis) error {
+		calls++
+		require.Len(t, hits, 1)
+		require.Equal(t, "synthetic observation", hits[0].Analysis.Features["text"])
+		cancel()
+		return ctx.Err()
+	})
+	require.ErrorIs(t, e, context.Canceled)
+	require.Equal(t, 1, calls)
+	require.True(t, released.Load())
 }

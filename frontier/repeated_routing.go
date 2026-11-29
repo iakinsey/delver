@@ -36,7 +36,7 @@ func (s *Store) initializeRepeated() error {
 	s.repeatedEpoch = repeatedDigest(struct {
 		Version  int
 		Settings repetition.Settings
-	}{2, settings})
+	}{repetition.ProfileVersion, settings})
 	var state RepeatedRouting
 	if err := s.db.View(func(tx *badger.Txn) error { return repeatedRead(tx, "repeated/routing", &state) }); err != nil {
 		return err
@@ -54,7 +54,7 @@ func (s *Store) initializeRepeated() error {
 		hash := repeatedDigest(struct {
 			Version  int
 			Settings repetition.Settings
-		}{2, s.repeatedSettings()})
+		}{repetition.ProfileVersion, s.repeatedSettings()})
 		changed := state.Format == 0 || state.Settings != hash
 		if state.Format == 0 {
 			state = RepeatedRouting{Format: 1, Target: 1, Epoch: 1, Phase: "chunks", Settings: hash}

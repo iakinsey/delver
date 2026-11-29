@@ -11,8 +11,8 @@ import (
 
 func TestConfigurationProxyIsVisibleAndOtherSecretsRoundTrip(t *testing.T) {
 	s := testSupervisor(t)
-	RegisterResource("secret_fixture", func(json.RawMessage) (interface{}, error) { return struct{}{}, nil })
-	defer RegisterResource("secret_fixture", nil)
+	RegisterResource("secret_fixture", func(json.RawMessage) (interface{}, error) { return struct{}{}, nil }, ContentMetadataOnly)
+	defer RegisterResource("secret_fixture", nil, ContentMetadataOnly)
 	s.state.Active.Config.HTTPClient.HTTPProxyUrl = "http://user:proxy-password@localhost:8088/"
 	s.state.Active.Resources = []config.Resource{{Name: "secret", Type: "secret_fixture", Parameters: json.RawMessage(`{"api_key":"private-key","nested":{"password":"nested-password"},"endpoint":"https://example.test/?token=query-secret"}`)}}
 	result := redactConfiguration(operationsState{Active: s.state.Active})

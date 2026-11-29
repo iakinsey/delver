@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/dgraph-io/badger/v3"
+	"github.com/iakinsey/delver/protection"
 	"github.com/iakinsey/delver/site"
 	"github.com/iakinsey/delver/trap"
 	"github.com/iakinsey/delver/types/message"
@@ -48,6 +49,34 @@ type TrapDecision struct {
 }
 
 func (s *Store) ObserveTrap(ctx context.Context, o trap.Observation) (bool, error) {
+	p := s.params.Traps
+	if p == nil || !p.Enabled || len(o.Signature) != 64 || o.Tokens < 5 {
+		return false, nil
+	}
+	var blocked bool
+	err := s.policy.GuardMany([]string{o.URI, site.HTTPURL(o.Site)}, func() error {
+		// Register the write before inspecting references. A concurrent policy
+		// activation joins this write before its purge; later observations filter
+		// already-blocked destinations without dropping the allowed source page.
+		kept := make([]string, 0, len(o.Destinations))
+		for _, destination := range o.Destinations {
+			if e := s.policy.Check(site.HTTPURL(destination)); e != nil {
+				if e == protection.ErrBlocked {
+					continue
+				}
+				return e
+			}
+			kept = append(kept, destination)
+		}
+		o.Destinations = kept
+		var e error
+		blocked, e = s.observeTrap(ctx, o)
+		return e
+	})
+	return blocked, err
+}
+
+func (s *Store) observeTrap(ctx context.Context, o trap.Observation) (bool, error) {
 	p := s.params.Traps
 	if p == nil || !p.Enabled || len(o.Signature) != 64 || o.Tokens < 5 {
 		return false, nil

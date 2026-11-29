@@ -43,3 +43,21 @@ func (p *Policy) WaitHealthy(ctx context.Context) error {
 		}
 	}
 }
+
+// WriteFence invalidates a long-running rewrite when policy state changes.
+// The caller must also register its write through GuardMany.
+func (p *Policy) WriteFence() func() error {
+	if p == nil {
+		return func() error { return nil }
+	}
+	index := p.current.Load()
+	return func() error {
+		if e := p.HealthError(); e != nil {
+			return e
+		}
+		if p.current.Load() != index {
+			return ErrChanged
+		}
+		return nil
+	}
+}

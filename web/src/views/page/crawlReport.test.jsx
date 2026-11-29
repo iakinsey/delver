@@ -9,8 +9,16 @@ import {
 import { MemoryRouter, Route } from "react-router-dom";
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import CrawlReport from "./crawlReport";
+import RunStats from "./runStats";
 import { apiRequest } from "./crawlApi";
-vi.mock("./crawlApi", () => ({ apiRequest: vi.fn() }));
+vi.mock("./crawlApi", () => {
+  const apiRequest = vi.fn();
+  return {
+    apiRequest,
+    crawlAPI: (action, data, options) =>
+      apiRequest(`crawls/${action}`, data, options),
+  };
+});
 vi.mock("./hostGraph", () => ({
   HostGraph: ({ view }) => (
     <div data-testid="graph">{view.nodes.length} graph nodes</div>
@@ -39,6 +47,20 @@ afterEach(() => {
 });
 beforeEach(() => {
   apiRequest.mockImplementation(async (path, data) => {
+    if (path.endsWith("/host_report"))
+      return {
+        host: data.host,
+        found: true,
+        known: 8,
+        visited: 6,
+        not_visited: 2,
+        attempts: 8,
+        successes: 6,
+        failures: 2,
+        statuses: [],
+        records: [],
+        revision: 1,
+      };
     if (path.endsWith("/report")) return summary;
     if (path.endsWith("/hosts"))
       return [{ id: 1, name: "example.test", visited: 6, known: 8 }];
@@ -70,7 +92,7 @@ beforeEach(() => {
 });
 describe("crawl report", () => {
   it("shows agreed metrics and historical rate basis without opening the graph", async () => {
-    mount();
+    render(<RunStats crawlId="crawl-1" runId="run-1" />);
     await screen.findByText("12.25");
     expect(screen.getByText("URLs visited")).toBeVisible();
     expect(screen.getByText("URLs not visited")).toBeVisible();
@@ -82,7 +104,7 @@ describe("crawl report", () => {
   });
   it("opens a selected host with default depth and exposes authority and bridge facts", async () => {
     mount();
-    await screen.findByText("Requests/s");
+    await screen.findByRole("combobox");
     const search = screen.getByRole("combobox");
     fireEvent.focus(search);
     fireEvent.change(search, { target: { value: "example" } });
@@ -90,7 +112,9 @@ describe("crawl report", () => {
     fireEvent.keyDown(search, { key: "ArrowDown" });
     fireEvent.keyDown(search, { key: "Enter" });
     await screen.findByTestId("graph");
-    expect(screen.getByText(/Authority percentile: 90/)).toBeVisible();
+    expect(
+      screen.getByText(/Neighborhood authority percentile: 90/),
+    ).toBeVisible();
     expect(
       screen.getByRole("button", { name: "Grouped", exact: true }),
     ).toBeDisabled();
@@ -141,7 +165,7 @@ describe("crawl report", () => {
       throw Error(path);
     });
     mount();
-    await screen.findByText("Requests/s");
+    await screen.findByRole("combobox");
     fireEvent.focus(screen.getByRole("combobox"));
     await waitFor(() => expect(screen.getAllByRole("option")).toHaveLength(20));
     expect(screen.getAllByRole("option")[0]).toHaveTextContent("h00.test");
@@ -162,7 +186,7 @@ describe("crawl report", () => {
       counts: { ...summary.counts, partial: true },
       backfill_error: "Indexed history unavailable",
     });
-    mount();
+    render(<RunStats crawlId="crawl-1" runId="run-1" />);
     await screen.findByText("Partial history");
     expect(screen.getByRole("alert")).toHaveTextContent(
       "Indexed history unavailable",
@@ -170,7 +194,7 @@ describe("crawl report", () => {
   });
   it("reports failures without manufacturing zero counts", async () => {
     apiRequest.mockRejectedValue(Error("run required"));
-    mount();
+    render(<RunStats crawlId="crawl-1" runId="run-1" />);
     await screen.findByRole("alert");
     expect(screen.getByRole("alert")).toHaveTextContent("run required");
     expect(

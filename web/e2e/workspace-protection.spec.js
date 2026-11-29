@@ -30,7 +30,10 @@ test.describe("workspace protection", () => {
     if (fixture) await fixture.stop();
   });
   for (const layout of ["desktop", "mobile"]) {
-    test(`protection toggles align with labels ${layout}`, async ({ page }) => {
+    test(`protection toggles align with labels ${layout}`, async ({
+      page,
+      request,
+    }) => {
       await page.setViewportSize(
         layout === "mobile"
           ? { width: 390, height: 844 }
@@ -59,6 +62,15 @@ test.describe("workspace protection", () => {
       await enabled.locator("..").click();
       await expect(enabled).not.toBeChecked();
       await page.goto(`${base}/workspace/configuration?view=restricted`);
+      const captured = await policy(request, "state");
+      const contextIndex = captured.rules.findIndex(
+        (r) => r.mode === "context",
+      );
+      expect(contextIndex).toBeGreaterThanOrEqual(0);
+      expect(captured.rules[contextIndex].phrases).toBeNull();
+      await expect(
+        page.getByLabel(`Context window ${contextIndex + 1}`, { exact: true }),
+      ).toHaveValue("32");
       const rule = page.getByRole("checkbox").first();
       await aligned(rule);
       await rule.locator("..").click();
@@ -490,6 +502,18 @@ test.describe("workspace protection", () => {
       await page.getByLabel("Fetch limit", { exact: true }).fill("120");
       await page.getByText("Request pacing", { exact: true }).click();
       await page.getByLabel("Request delay", { exact: true }).fill("0s");
+      // Keep this UI restoration fixture ordered. Concurrent better-path
+      // refetches can repeat observations and reset fresh-link evidence before
+      // its fixed fetch cap; concurrent traversal is covered by backend tests.
+      await page.getByText("Requests", { exact: true }).click();
+      const execution = page.locator(".fetch-settings details").filter({
+        has: page.locator("summary", { hasText: /^Execution$/ }),
+      });
+      if (!(await execution.evaluate((node) => node.open)))
+        await execution.locator("summary").click();
+      await page
+        .getByLabel("Concurrent requests overall", { exact: true })
+        .fill("1");
       await page
         .getByRole("button", { name: "Create and start", exact: true })
         .click();
@@ -510,7 +534,7 @@ test.describe("workspace protection", () => {
           await api(request, "report", { crawl_id: record.id })
         ).counts;
         await page.goto(`${base}/crawls/${record.id}/report`);
-        const search = page.getByRole("combobox", { name: "Search hosts" });
+        const search = page.getByRole("combobox", { name: "Search host" });
         await search.fill(`outside-${family}.invalid`);
         await search.focus();
         await page
@@ -533,7 +557,7 @@ test.describe("workspace protection", () => {
         await expect(hiddenMessage).toBeVisible();
         await page
           .getByRole("navigation", { name: "Crawl views" })
-          .getByRole("button", { name: "Graph", exact: true })
+          .getByRole("button", { name: "Network", exact: true })
           .click();
         await page.getByText("Generation parameters", { exact: true }).click();
         await page
@@ -612,7 +636,7 @@ test.describe("workspace protection", () => {
           .toBe(2);
         await page
           .getByRole("navigation", { name: "Crawl views" })
-          .getByRole("button", { name: "Graph", exact: true })
+          .getByRole("button", { name: "Network", exact: true })
           .click();
         await page
           .getByRole("button", { name: "Regenerate", exact: true })

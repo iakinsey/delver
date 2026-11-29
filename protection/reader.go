@@ -34,6 +34,12 @@ func (r *Inspector) Read(buffer []byte) (int, error) {
 		clear(buffer[:n])
 		return 0, failure
 	}
+	if e == io.EOF {
+		if failure := r.Finish(); failure != nil {
+			clear(buffer[:n])
+			return 0, failure
+		}
+	}
 	return n, e
 }
 
@@ -55,7 +61,7 @@ func (r *Inspector) InspectChunk(buffer []byte) error {
 			r.window = r.window[:keep]
 		}
 		r.window = append(r.window, part...)
-		if failure := r.policy.inspectNormalizedURL(r.uri, r.window, r.normalizedURL, r.crawl, r.run, r.depth); failure != nil {
+		if failure := r.inspect(false); failure != nil {
 			r.Close()
 			return failure
 		}
@@ -64,3 +70,26 @@ func (r *Inspector) InspectChunk(buffer []byte) error {
 	return nil
 }
 func (r *Inspector) Close() error { clear(r.window); r.window = nil; return nil }
+
+// Finish checks the last partial context before a successful response commits.
+func (r *Inspector) Finish() error { return r.inspect(true) }
+func (r *Inspector) inspect(final bool) error {
+	if e := r.ctx.Err(); e != nil {
+		return e
+	}
+	if e := r.policy.Check(r.uri); e != nil {
+		return e
+	}
+	if r.policy == nil {
+		return nil
+	}
+	a := r.policy.assess(r.uri, r.window, "", r.normalizedURL, final)
+	if a.Disposition == "block" {
+		_, e := r.policy.Trigger(r.uri, a.RuleID, r.crawl, r.run, r.depth)
+		return e
+	}
+	if a.Disposition == "review" {
+		return r.policy.RecordReview(r.uri, a, r.crawl, r.run)
+	}
+	return nil
+}

@@ -1,6 +1,7 @@
 package transformers
 
 import (
+	"bytes"
 	"encoding/json"
 
 	"github.com/iakinsey/delver/types"
@@ -18,7 +19,9 @@ func (s *compositeTransformer) Perform(msg json.RawMessage) ([]*types.Indexable,
 	var composite message.CompositeAnalysis
 	var results []*types.Indexable
 
-	if err := json.Unmarshal(msg, &composite); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(msg))
+	decoder.UseNumber()
+	if err := decoder.Decode(&composite); err != nil {
 		return nil, errors.Wrap(err, "transformer failed to parse metrics")
 	}
 

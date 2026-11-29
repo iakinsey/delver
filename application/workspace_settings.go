@@ -1,6 +1,7 @@
 package application
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -27,9 +28,16 @@ func (w *Workspace) loadRegistry(data []byte) error {
 		return err
 	}
 	if envelope.Version != 0 {
-		if envelope.Version != 2 {
+		if envelope.Version != 2 && envelope.Version != 3 {
 			return fmt.Errorf("unsupported workspace schema %d", envelope.Version)
 		}
+		if envelope.Version == 2 {
+			if e := w.backupRetentionRegistry(data); e != nil {
+				return e
+			}
+			w.dirty = true
+		}
+
 		var registry workspaceRegistry
 		if err := json.Unmarshal(data, &registry); err != nil {
 			return err
@@ -194,4 +202,46 @@ func (w *Workspace) HandleWorkspace(ctx context.Context, action string, raw json
 	}
 	w.gate.SetLimits(w.settings.Execution.HostConcurrency, w.settings.Execution.HostDelay.Value())
 	return w.settings, nil
+}
+
+// An incomplete backup is never accepted as a successful migration checkpoint.
+func (w *Workspace) backupRetentionRegistry(data []byte) error {
+	dir := filepath.Join(w.root, "migration-backups")
+	if e := os.MkdirAll(dir, 0700); e != nil {
+		return e
+	}
+	path := filepath.Join(dir, "crawls-v2.json")
+	if previous, e := os.ReadFile(path); e == nil {
+		if !bytes.Equal(previous, data) {
+			return fmt.Errorf("workspace migration backup differs from source registry")
+		}
+		return nil
+	} else if !os.IsNotExist(e) {
+		return e
+	}
+	f, e := os.CreateTemp(dir, ".crawls-v2-*")
+	if e != nil {
+		return e
+	}
+	defer os.Remove(f.Name())
+	if _, e = f.Write(data); e != nil {
+		f.Close()
+		return e
+	}
+	if e = f.Sync(); e != nil {
+		f.Close()
+		return e
+	}
+	if e = f.Close(); e != nil {
+		return e
+	}
+	if e = os.Link(f.Name(), path); e != nil {
+		return e
+	}
+	directory, e := os.Open(dir)
+	if e != nil {
+		return e
+	}
+	defer directory.Close()
+	return directory.Sync()
 }

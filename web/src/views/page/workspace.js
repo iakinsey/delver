@@ -1,7 +1,8 @@
+import CleanupStatus from "./cleanupStatus";
 import { TrapExclusions } from "./trapExclusions";
 import { ProtectionSettings } from "./protectionSettings";
 import CrawlNavigation from "./crawlNavigation";
-import { ResultsPanel, RunHistory } from "./runViews";
+import { RunHistory } from "./runViews";
 import { ExecutionLimits } from "./executionLimits";
 import { FetchMetrics } from "./fetchMetrics";
 import React, { useEffect, useState, useRef } from "react";
@@ -77,9 +78,7 @@ export default function Workspace({ defaults }) {
     [ops, setOps] = useState({}),
     [queue, setQueue] = useState("requests"),
     [failures, setFailures] = useState(null),
-    [failureOffset, setFailureOffset] = useState(0),
-    [results, setResults] = useState({ rows: [] }),
-    [resultsRun, setResultsRun] = useState("");
+    [failureOffset, setFailureOffset] = useState(0);
   const [deleteOpen, setDeleteOpen] = useState(false),
     [preserveLogs, setPreserveLogs] = useState(true);
   const deleting = useRef("");
@@ -89,7 +88,7 @@ export default function Workspace({ defaults }) {
     deleteTrigger.current?.focus();
   }
   const selection = useRef("");
-  selection.current = `${selected}:${resultsRun}`;
+  selection.current = selected;
   const detail = crawls.find((c) => c.id === selected),
     run = detail?.runs?.at(-1),
     runtime = detail?.runtime || {},
@@ -138,18 +137,11 @@ export default function Workspace({ defaults }) {
       history.replace("/");
       return;
     }
-    const key = `${selected}:${resultsRun}`;
+    const key = selected;
     if (record && key === selection.current) {
       const o = await crawlAPI("operations", { crawl_id: selected });
       if (key !== selection.current) return;
       setOps(o);
-      if (record.runs.length) {
-        const data = await crawlAPI("results", {
-          crawl_id: selected,
-          run_id: resultsRun,
-        });
-        if (key === selection.current) setResults(data);
-      }
       const failed = failurePage.current;
       if (
         key === selection.current &&
@@ -180,13 +172,11 @@ export default function Workspace({ defaults }) {
       live = false;
       clearTimeout(timer);
     };
-  }, [selected, resultsRun, queue, failureOffset, configuration]);
+  }, [selected, queue, failureOffset, configuration]);
   useEffect(() => {
     setOps({});
-    setResults({ rows: [] });
     setFailures(null);
     setFailureOffset(0);
-    setResultsRun("");
     setDeleteOpen(false);
   }, [selected]);
   useEffect(() => {
@@ -429,6 +419,7 @@ export default function Workspace({ defaults }) {
                 <span role="status" className={`crawl-state ${state}`}>
                   {words(state)}
                 </span>
+                <CleanupStatus rows={detail.cleanup || []} />
                 <p>
                   {detail.expert
                     ? "Custom worker pipeline"
@@ -829,17 +820,14 @@ export default function Workspace({ defaults }) {
               ))}
             </details>
           </section>
-          <ResultsPanel
-            results={results}
-            resultsRun={resultsRun}
-            setResultsRun={setResultsRun}
-          />
           <TrapExclusions crawlId={selected} onError={setError} />
           <RunHistory
             runs={detail.runs}
-            onView={setResultsRun}
+            onView={(id) =>
+              history.push(`/crawls/${selected}/logs?run_id=${id}`)
+            }
             onReport={(id) =>
-              history.push(`/crawls/${selected}/report?run_id=${id}`)
+              history.push(`/crawls/${selected}/search?run_id=${id}`)
             }
           />
         </>

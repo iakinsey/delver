@@ -12,9 +12,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -31,7 +33,18 @@ type HttpFetcherParams struct {
 	ObjectStore objectstore.ObjectStore `json:"-" resource:"object_store"`
 }
 
+type pendingFetchObject struct {
+	key                      types.UUID
+	delivery, uri, effective string
+}
+type objectDeliveryContextKey struct{}
+
+func fetchDelivery(m types.Message) string { return m.ID + "\x00" + m.DeliveryID }
+
 type httpFetcher struct {
+	objectMu       sync.Mutex
+	pendingObjects map[types.UUID]pendingFetchObject
+
 	createMappedBody func(int64) (*mappedBody, error)
 	protection       *protection.Policy
 	crawlID, runID   string
@@ -98,6 +111,7 @@ func (s *httpFetcher) OnMessage(msg types.Message) (interface{}, error) {
 	return s.OnMessageContext(context.Background(), msg)
 }
 func (s *httpFetcher) OnMessageContext(ctx context.Context, msg types.Message) (interface{}, error) {
+	ctx = context.WithValue(ctx, objectDeliveryContextKey{}, fetchDelivery(msg))
 	request := message.FetcherRequest{}
 
 	if err := json.Unmarshal(msg.Message, &request); err != nil {
@@ -200,6 +214,19 @@ func (s *httpFetcher) doHttpRequest(ctx context.Context, request message.Fetcher
 	response.HTTPCode = res.StatusCode
 	response.Header = res.Header
 	key = types.NewV4()
+
+	if s.protection != nil {
+		s.objectMu.Lock()
+		if s.pendingObjects == nil {
+			s.pendingObjects = map[types.UUID]pendingFetchObject{}
+		}
+		delivery, _ := ctx.Value(objectDeliveryContextKey{}).(string)
+		if delivery != "\x00" {
+			s.pendingObjects[key] = pendingFetchObject{key: key, delivery: delivery, uri: request.URI, effective: response.EffectiveURI}
+		}
+		s.objectMu.Unlock()
+
+	}
 
 	if s.protection == nil {
 		log.Printf("GET %d %s", response.HTTPCode, request.URI)
@@ -412,6 +439,18 @@ func (s *httpFetcher) readProtected(ctx context.Context, original, effective str
 }
 
 func (s *httpFetcher) PurgeMatching(ctx context.Context, match func(string) bool) error {
+	s.objectMu.Lock()
+	for key, owner := range s.pendingObjects {
+		if match(owner.uri) || owner.effective != "" && match(owner.effective) {
+			if e := s.ObjectStore.Delete(key); e != nil && !os.IsNotExist(e) {
+				s.objectMu.Unlock()
+				return e
+			}
+			delete(s.pendingObjects, key)
+		}
+	}
+	s.objectMu.Unlock()
+
 	for _, resource := range []interface{}{s.robots, s.Client} {
 		if p, ok := resource.(interface {
 			PurgeMatching(context.Context, func(string) bool) error
@@ -422,4 +461,41 @@ func (s *httpFetcher) PurgeMatching(ctx context.Context, match func(string) bool
 		}
 	}
 	return nil
+}
+
+func (s *httpFetcher) DiscardDelivery(m types.Message, outputs []types.Message) {
+	retained := map[types.UUID]bool{}
+	for _, output := range outputs {
+		if output.MessageType == types.FetcherResponseType {
+			var response message.FetcherResponse
+			if json.Unmarshal(output.Message, &response) == nil && response.StoreKey != "" {
+				retained[response.StoreKey] = true
+			}
+		}
+	}
+
+	s.objectMu.Lock()
+	defer s.objectMu.Unlock()
+	for key, owner := range s.pendingObjects {
+		if owner.delivery != fetchDelivery(m) {
+			continue
+		}
+		if !retained[key] || errorspkg.Is(s.protection.Check(owner.uri), protection.ErrBlocked) || owner.effective != "" && errorspkg.Is(s.protection.Check(owner.effective), protection.ErrBlocked) {
+			// A failed delete remains tracked and is surfaced by purge verification.
+			if e := s.ObjectStore.Delete(key); e != nil && !os.IsNotExist(e) {
+				continue
+			}
+		}
+		delete(s.pendingObjects, key)
+	}
+}
+func (s *httpFetcher) VerifyNoMatches(ctx context.Context, match func(string) bool) error {
+	s.objectMu.Lock()
+	defer s.objectMu.Unlock()
+	for _, owner := range s.pendingObjects {
+		if match(owner.uri) || owner.effective != "" && match(owner.effective) {
+			return fmt.Errorf("blocked response object remains")
+		}
+	}
+	return ctx.Err()
 }

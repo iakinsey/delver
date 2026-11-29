@@ -33,7 +33,8 @@ type crawlRecord struct {
 	Attempts int
 }
 type crawlQueue struct {
-	policy *protection.Policy
+	content *ContentPolicy
+	policy  *protection.Policy
 	admission
 	db                             *badger.DB
 	params                         CrawlQueueParams
@@ -70,7 +71,11 @@ func NewCrawlQueue(p CrawlQueueParams) (Queue, error) {
 	// Preserve the memtable's supported transaction size. The budget covers
 	// read caches; two memtables/compactors bound write-side concurrency.
 	budget := int64(p.CacheBudgetMB) << 20
-	db, err := badger.Open(badger.DefaultOptions(p.Path).WithLogger(nil).WithSyncWrites(true).WithBlockCacheSize(budget * 3 / 4).WithIndexCacheSize(budget / 4).WithNumMemtables(2).WithNumCompactors(2))
+	options := badger.DefaultOptions(p.Path).WithLogger(nil).WithSyncWrites(true).WithBlockCacheSize(budget * 3 / 4).WithIndexCacheSize(budget / 4).WithNumMemtables(2).WithNumCompactors(2)
+	if e := recoverContentCompaction(p.Path, options); e != nil {
+		return nil, e
+	}
+	db, err := badger.Open(options)
 	if err != nil {
 		return nil, err
 	}
@@ -116,6 +121,11 @@ func (s *crawlQueue) Put(msg types.Message, priority int) error {
 }
 func (s *crawlQueue) SetProtection(p *protection.Policy) { s.policy = p }
 func (s *crawlQueue) PutContext(ctx context.Context, msg types.Message, priority int) error {
+	var err error
+	msg, err = prepareQueuedContent(msg, s.content, s.policy)
+	if err != nil {
+		return err
+	}
 	return s.policy.GuardPayload(msg.Message, func() error { return s.putProtected(ctx, msg, priority) })
 }
 func (s *crawlQueue) putProtected(ctx context.Context, msg types.Message, priority int) error {
@@ -416,6 +426,13 @@ func (s *crawlQueue) Close() error {
 func (s *crawlQueue) GetChannel() chan types.Message { return s.channel }
 func (s *crawlQueue) EndTransaction(msg types.Message, success bool) error {
 	defer s.finish(msg)
+	err := s.policy.GuardMany(protection.PayloadURLs(msg.Message), func() error { return s.endTransaction(msg, success) })
+	if errors.Is(err, protection.ErrBlocked) {
+		return nil
+	}
+	return err
+}
+func (s *crawlQueue) endTransaction(msg types.Message, success bool) error {
 	key, err := s.key(msg)
 	if err != nil {
 		return err
@@ -434,6 +451,18 @@ func (s *crawlQueue) EndTransaction(msg types.Message, success bool) error {
 		}
 		if record.Message.ID != msg.ID {
 			return fmt.Errorf("stale crawl acknowledgment")
+		}
+		if msg.LastError != "" && s.policy != nil {
+			raw, _ := json.Marshal(map[string]string{"last_error": msg.LastError})
+			clean, e := s.policy.SanitizePayload(raw)
+			if e != nil {
+				return e
+			}
+			var value map[string]string
+			if e = json.Unmarshal(clean, &value); e != nil {
+				return e
+			}
+			msg.LastError = value["last_error"]
 		}
 		record.Message.LastError = msg.LastError
 		record.Updated = time.Now().UnixNano()
@@ -525,6 +554,11 @@ func (s *crawlQueue) LoadOutputs(msg types.Message) ([]types.Message, bool, erro
 	return outputs, err == nil, err
 }
 func (s *crawlQueue) SaveOutputs(msg types.Message, outputs []types.Message) error {
+	var err error
+	outputs, err = prepareQueuedOutputs(outputs, s.content, s.policy)
+	if err != nil {
+		return err
+	}
 	return s.policy.GuardPayload(msg.Message, func() error { return s.saveProtectedOutputs(msg, outputs) })
 }
 func (s *crawlQueue) saveProtectedOutputs(msg types.Message, outputs []types.Message) error {

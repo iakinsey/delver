@@ -33,6 +33,7 @@ type Target struct {
 	Distance int    `json:"distance"`
 }
 type Incident struct {
+	Cleanup       *CleanupProgress  `json:"cleanup,omitempty"`
 	SourceName    string            `json:"source_name,omitempty"`
 	SourceVersion string            `json:"source_version,omitempty"`
 	TargetCount   int               `json:"target_count"`
@@ -53,13 +54,15 @@ type Incident struct {
 	Progress      map[string]string `json:"progress"`
 }
 type State struct {
-	Inspection    *InspectionMemory `json:"inspection,omitempty"`
-	Health        string            `json:"health,omitempty"`
-	InspectionMiB int               `json:"inspection_memory_mib"`
-	Revision      uint64            `json:"revision"`
-	Lists         []List            `json:"lists"`
-	Rules         []Rule            `json:"rules"`
-	Incidents     []Incident        `json:"incidents"`
+	RecoveryCopies []RecoveryCopy    `json:"recovery_copies"`
+	RulesVersion   int               `json:"rules_version"`
+	Inspection     *InspectionMemory `json:"inspection,omitempty"`
+	Health         string            `json:"health,omitempty"`
+	InspectionMiB  int               `json:"inspection_memory_mib"`
+	Revision       uint64            `json:"revision"`
+	Lists          []List            `json:"lists"`
+	Rules          []Rule            `json:"rules"`
+	Incidents      []Incident        `json:"incidents"`
 }
 type flight struct {
 	uri    string
@@ -74,6 +77,7 @@ type policyIndex struct {
 var ErrCancelled = errors.New("protection cleanup cancelled")
 
 type Policy struct {
+	recoveryDigest              atomic.Value
 	purgeCancels                map[string]context.CancelFunc
 	writeSequence               uint64
 	writes                      map[uint64]struct{}
@@ -100,8 +104,10 @@ type Policy struct {
 }
 
 type normalizedRule struct {
-	id      string
-	phrases []string
+	id       string
+	phrases  []string
+	context  *contextRule
+	negative *phraseContext
 }
 
 func Open(path string) (*Policy, error) {
@@ -118,6 +124,10 @@ func Open(path string) (*Policy, error) {
 		db.Close()
 		return nil, e
 	}
+	if e = p.upgradeRules(); e != nil {
+		db.Close()
+		return nil, e
+	}
 	if p.state.InspectionMiB == 0 {
 		p.state.InspectionMiB = 256
 	}
@@ -129,21 +139,24 @@ func Open(path string) (*Policy, error) {
 	p.reindexLocked()
 	return p, nil
 }
-func (p *Policy) Close() error { return p.db.Close() }
+func (p *Policy) Close() error {
+	if p == nil || p.db == nil {
+		return nil
+	}
+	return p.db.Close()
+}
 func (p *Policy) Snapshot() State {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	s := p.state
+	s.RecoveryCopies = append([]RecoveryCopy{}, s.RecoveryCopies...)
 	memory := p.memorySnapshotLocked()
 	s.Inspection = &memory
 	s.Lists = append([]List{}, s.Lists...)
 	for n := range s.Lists {
 		s.Lists[n].Entries = append([]Entry{}, s.Lists[n].Entries...)
 	}
-	s.Rules = append([]Rule{}, s.Rules...)
-	for n := range s.Rules {
-		s.Rules[n].Phrases = append([]string{}, s.Rules[n].Phrases...)
-	}
+	s.Rules = cloneRules(s.Rules)
 	s.Incidents = p.incidentsLocked()
 	return s
 }
@@ -169,7 +182,7 @@ func (p *Policy) reindexLocked() {
 		if !rule.Enabled {
 			continue
 		}
-		prepared := normalizedRule{id: rule.ID}
+		prepared := normalizedRule{id: rule.ID, context: compileContext(rule), negative: compilePhraseContext(rule)}
 		for _, phrase := range rule.Phrases {
 			prepared.phrases = append(prepared.phrases, normalizedText(phrase))
 		}
@@ -193,6 +206,7 @@ func (p *Policy) reindexLocked() {
 	p.reindexQuarantinesLocked()
 }
 func (p *Policy) reindexQuarantinesLocked() {
+	p.recoveryDigest.Store("")
 	p.quarantines = map[string]string{}
 	for _, i := range p.state.Incidents {
 		if i.Kind == "restricted" {
@@ -368,7 +382,10 @@ func (p *Policy) update(revision uint64, lists []List, rules []Rule, job *Incide
 	}
 	seen = map[string]bool{}
 	for _, r := range rules {
-		if r.ID == "" || seen[r.ID] || len(r.Phrases) == 0 {
+		if err := validateContext(r); err != nil {
+			return err
+		}
+		if r.ID == "" || seen[r.ID] || (r.Mode != "context" && len(r.Phrases) == 0) {
 			return fmt.Errorf("unique rule ID and phrases required")
 		}
 		seen[r.ID] = true
@@ -410,7 +427,12 @@ func (p *Policy) update(revision uint64, lists []List, rules []Rule, job *Incide
 	if job != nil {
 		p.state.Incidents = append(p.state.Incidents, *job)
 	}
-	p.state.Rules = rules
+	p.state.Rules = cloneRules(rules)
+	for _, r := range rules {
+		if r.Mode == "context" || len(r.Exclusions) > 0 {
+			p.state.RulesVersion = 2
+		}
+	}
 	p.state.Revision++
 	if e := p.persistLocked(); e != nil {
 		p.state = old
@@ -438,14 +460,18 @@ func (p *Policy) Trigger(raw, rule, crawl, run string, depth int) (Incident, err
 		}
 	}
 	sourceName := ""
+	sourceVersion := "1"
 	for _, r := range p.state.Rules {
 		if r.ID == rule {
 			sourceName = r.Name
+			if r.Version > 0 {
+				sourceVersion = fmt.Sprint(r.Version)
+			}
 			break
 		}
 	}
 	location, _ := NormalizeDestination(raw)
-	i := Incident{SourceName: sourceName, ID: uuid.NewString(), CrawlID: crawl, RunID: run, URL: location, RuleID: rule, Kind: "restricted", Created: time.Now().UTC(), Depth: depth, Targets: []Target{{Site: site.Key(raw), Reason: "detected_site"}}, State: "pending", Progress: map[string]string{}}
+	i := Incident{SourceVersion: sourceVersion, SourceName: sourceName, ID: uuid.NewString(), CrawlID: crawl, RunID: run, URL: location, RuleID: rule, Kind: "restricted", Created: time.Now().UTC(), Depth: depth, Targets: []Target{{Site: site.Key(raw), Reason: "detected_site"}}, State: "pending", Progress: map[string]string{}}
 	p.state.Incidents = append(p.state.Incidents, copyIncident(i, 0, len(i.Targets)))
 	// Keep the in-memory deny even on disk failure, and return the persistence error.
 	e := p.persistLocked()
@@ -458,6 +484,10 @@ func (p *Policy) Trigger(raw, rule, crawl, run string, depth int) (Incident, err
 	return i, ErrBlocked
 }
 func (p *Policy) SetIncident(i Incident) error {
+	if i.Cleanup != nil {
+		copy := *i.Cleanup
+		i.Cleanup = &copy
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for n, v := range p.state.Incidents {
@@ -473,6 +503,7 @@ func (p *Policy) SetIncident(i Incident) error {
 				i.Partial = v.Partial
 				i.Depth = v.Depth
 			}
+
 			progress := map[string]string{}
 			for key, value := range i.Progress {
 				progress[key] = value
@@ -492,6 +523,14 @@ func (p *Policy) SetIncident(i Incident) error {
 				i.Targets = append([]Target{}, i.Targets...)
 			}
 			p.state.Incidents[n] = i
+			if changed {
+				p.recoveryDigest.Store("")
+			}
+			if i.State == "completed" && (i.Kind == "restricted" || i.Kind == "blocklist") && p.pendingRecoveryLocked() > 0 {
+				i.State = "waiting_for_recovery"
+				i.Progress["recovery_copies"] = "pending"
+				p.state.Incidents[n] = i
+			}
 			e := p.persistLocked()
 			if e != nil && i.State == "completed" {
 				p.state.Incidents[n] = v
@@ -579,20 +618,15 @@ func (p *Policy) inspectNormalizedURL(raw string, body []byte, normalizedURL, cr
 	if e := p.Check(raw); e != nil {
 		return e
 	}
-	text := normalizedText(string(body))
-	p.mu.RLock()
-	// Rebuilt under the lock on every successful rule update; snapshots remain
-	// immutable so matching neither copies rules nor retains page content.
-	rules := p.compiledRules
-	p.mu.RUnlock()
-	for _, r := range rules {
-		for _, phrase := range r.phrases {
-			if phraseMatchesJoined(text, normalizedURL, phrase) {
-				_, e := p.Trigger(raw, r.id, crawl, run, depth)
-				return e
-			}
-		}
+	a := p.assess(raw, body, "", normalizedURL, true)
+	if a.Disposition == "block" {
+		_, e := p.Trigger(raw, a.RuleID, crawl, run, depth)
+		return e
 	}
+	if a.Disposition == "review" {
+		return p.RecordReview(raw, a, crawl, run)
+	}
+
 	return nil
 }
 

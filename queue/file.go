@@ -34,6 +34,7 @@ const identifierRegex = `^\d+-\d+-\d+-` + nameRegex + "$"
 var errQueueEmpty = errors.New("queue is empty")
 
 type fileQueue struct {
+	content         *ContentPolicy
 	candidates      []fileCandidate
 	candidatesReady bool
 	candidatesMore  bool
@@ -175,6 +176,11 @@ func (s *fileQueue) GetChannel() chan types.Message {
 
 func (s *fileQueue) SetProtection(p *protection.Policy) { s.policy = p }
 func (s *fileQueue) Put(message types.Message, priority int) error {
+	var err error
+	message, err = prepareQueuedContent(message, s.content, s.policy)
+	if err != nil {
+		return err
+	}
 	return s.policy.GuardPayload(message.Message, func() error { return s.putProtected(message, priority) })
 }
 func (s *fileQueue) putProtected(message types.Message, priority int) error {
@@ -275,9 +281,46 @@ func (s *fileQueue) Prepare() error {
 }
 
 func (s *fileQueue) EndTransaction(message types.Message, success bool) error {
+	defer s.finish(message)
+	err := s.policy.GuardMany(protection.PayloadURLs(message.Message), func() error {
+		if !success && s.policy != nil {
+			raw, e := json.Marshal(message)
+			if e != nil {
+				return e
+			}
+			clean, e := s.policy.SanitizePayload(raw)
+			if e != nil {
+				return e
+			}
+			if clean == nil {
+				return protection.ErrBlocked
+			}
+			if e = json.Unmarshal(clean, &message); e != nil {
+				return e
+			}
+		}
+		return s.endTransaction(message, success)
+	})
+	if errors.Is(err, protection.ErrBlocked) {
+		s.putLock.Lock()
+		defer s.putLock.Unlock()
+		delivery := message.DeliveryID
+		if delivery == "" {
+			delivery = message.ID
+		}
+		path := filepath.Join(s.path, delivery) + claimedSuffix
+		for _, name := range []string{path, path + ".outputs"} {
+			if e := os.Remove(name); e != nil && !os.IsNotExist(e) {
+				return e
+			}
+		}
+		return nil
+	}
+	return err
+}
+func (s *fileQueue) endTransaction(message types.Message, success bool) error {
 	s.putLock.Lock()
 	defer s.putLock.Unlock()
-	defer s.finish(message)
 	delivery := message.DeliveryID
 	if delivery == "" {
 		delivery = message.ID
@@ -523,9 +566,16 @@ func (s *fileQueue) LoadOutputs(msg types.Message) ([]types.Message, bool, error
 	return outputs, true, err
 }
 func (s *fileQueue) SaveOutputs(msg types.Message, outputs []types.Message) error {
+	var err error
+	outputs, err = prepareQueuedOutputs(outputs, s.content, s.policy)
+	if err != nil {
+		return err
+	}
 	return s.policy.GuardPayload(msg.Message, func() error { return s.saveProtectedOutputs(msg, outputs) })
 }
 func (s *fileQueue) saveProtectedOutputs(msg types.Message, outputs []types.Message) error {
+	s.putLock.Lock()
+	defer s.putLock.Unlock()
 	kept := []types.Message{}
 	for _, m := range outputs {
 		clean, e := s.policy.SanitizePayload(m.Message)

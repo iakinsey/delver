@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func atlasFixture(t *testing.T, n int) (*Store, string, AtlasInfo) {
+func atlasFixture(t testing.TB, n int) (*Store, string, AtlasInfo) {
 	t.Helper()
 	ctx := context.Background()
 	s, e := Open(filepath.Join(t.TempDir(), "source.sqlite"), false)

@@ -62,10 +62,10 @@ export function NetworkMembers({ call, snapshot, hostId }) {
         disabled={!offset}
         onClick={() => setOffset((n) => Math.max(0, n - 100))}
       >
-        Previous members
+        Previous snapshot members
       </button>
       <button disabled={!page.more} onClick={() => setOffset((n) => n + 100)}>
-        Next members
+        Next snapshot members
       </button>
     </section>
   );

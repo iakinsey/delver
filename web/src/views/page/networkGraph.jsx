@@ -1,3 +1,5 @@
+import RunStats from "./runStats";
+import { RepeatedFamilies } from "./repeatedFamilies";
 import { NetworkMembers } from "./networkMembers";
 import { useNetworkTiles, tileGeometry } from "./networkTiles";
 import CrawlNavigation from "./crawlNavigation";
@@ -5,6 +7,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation, useParams } from "react-router-dom";
 import { apiRequest } from "./crawlApi";
 import "./workspace.css";
+import "./report.css";
 import "./networkGraph.css";
 const defaults = {
   fold_repeated_pages: false,
@@ -469,294 +472,298 @@ export default function NetworkGraph() {
   return (
     <main className="crawl-workspace network-page">
       <header className="crawl-heading">
-        <h1>Host network</h1>
-        <CrawlNavigation crawlId={crawlId} active="Graph" />
+        <h1>Network</h1>
+        <CrawlNavigation crawlId={crawlId} active="Network" />
       </header>
-      {snapshot && (
-        <button
-          onClick={() =>
-            call("status")
-              .then(setStatus)
-              .catch((e) => setError(e.message))
-          }
-        >
-          Reload snapshot
-        </button>
-      )}
-      <form className="crawl-panel network-generation" onSubmit={generate}>
-        <details>
-          <summary>Generation parameters</summary>
-          <div className="network-controls">
-            {[
-              ["max_hosts", "Host limit", 10, 2000000],
-              ["max_edges", "Edge limit", 10, 10000000],
-              ["memory_mb", "Memory budget (MiB)", 64, 4096],
-              ["passes", "Analysis passes", 2, 40],
-              ["cluster_size", "Cluster size limit", 20, 5000],
-            ].map(([key, label, min, max]) => (
-              <label key={key}>
-                {label}
+      <RunStats crawlId={crawlId} runId={runId} />
+      <section className="crawl-panel network-panel" aria-label="Network">
+        <form className="crawl-panel network-generation" onSubmit={generate}>
+          <details>
+            <summary>Generation parameters</summary>
+            <div className="network-controls">
+              {[
+                ["max_hosts", "Host limit", 10, 2000000],
+                ["max_edges", "Edge limit", 10, 10000000],
+                ["memory_mb", "Memory budget (MiB)", 64, 4096],
+                ["passes", "Analysis passes", 2, 40],
+                ["cluster_size", "Cluster size limit", 20, 5000],
+              ].map(([key, label, min, max]) => (
+                <label key={key}>
+                  {label}
+                  <input
+                    type="number"
+                    min={min}
+                    max={max}
+                    required
+                    value={options[key]}
+                    disabled={running}
+                    onChange={(e) =>
+                      setOptions((o) => ({
+                        ...o,
+                        [key]: Number(e.target.value),
+                      }))
+                    }
+                  />
+                </label>
+              ))}
+            </div>
+            <div
+              className="network-filters"
+              role="group"
+              aria-label="Host filters"
+            >
+              <label className="crawl-check">
                 <input
-                  type="number"
-                  min={min}
-                  max={max}
-                  required
-                  value={options[key]}
+                  type="checkbox"
+                  checked={!!options.fold_repeated_pages}
                   disabled={running}
                   onChange={(e) =>
-                    setOptions((o) => ({ ...o, [key]: Number(e.target.value) }))
+                    setOptions((o) => ({
+                      ...o,
+                      fold_repeated_pages: e.target.checked,
+                    }))
                   }
                 />
+                Fold repeated-page families
               </label>
-            ))}
-          </div>
-          <div
-            className="network-filters"
-            role="group"
-            aria-label="Host filters"
-          >
-            <label className="crawl-check">
-              <input
-                type="checkbox"
-                checked={!!options.fold_repeated_pages}
-                disabled={running}
-                onChange={(e) =>
-                  setOptions((o) => ({
-                    ...o,
-                    fold_repeated_pages: e.target.checked,
-                  }))
-                }
-              />
-              Fold repeated-page families
-            </label>
-            <label className="crawl-check">
-              <input
-                type="checkbox"
-                checked={options.visited_only}
-                disabled={running}
-                onChange={(e) =>
-                  setOptions((o) => ({ ...o, visited_only: e.target.checked }))
-                }
-              />
-              Visited hosts only
-            </label>
-            <label className="crawl-check">
-              <input
-                type="checkbox"
-                checked={options.remove_orphans}
-                disabled={running}
-                onChange={(e) =>
-                  setOptions((o) => ({
-                    ...o,
-                    remove_orphans: e.target.checked,
-                  }))
-                }
-              />
-              Exclude orphans
-            </label>
-            <label className="crawl-check">
-              <input
-                type="checkbox"
-                checked={hideTraps}
-                onChange={(event) => {
-                  setHideTraps(event.target.checked);
-                  setStatus(null);
-                  setFrame(null);
-                  setError("");
-                }}
-              />
-              Hide trap-excluded hosts
-            </label>
-          </div>
-        </details>
-        <button type="submit" disabled={running || busy || !status}>
-          {snapshot ? "Regenerate" : "Generate"}
-        </button>
-        {running && (
-          <button
-            type="button"
-            onClick={() => call("cancel").catch((e) => setError(e.message))}
-          >
-            Cancel generation
+              <label className="crawl-check">
+                <input
+                  type="checkbox"
+                  checked={options.visited_only}
+                  disabled={running}
+                  onChange={(e) =>
+                    setOptions((o) => ({
+                      ...o,
+                      visited_only: e.target.checked,
+                    }))
+                  }
+                />
+                Visited hosts only
+              </label>
+              <label className="crawl-check">
+                <input
+                  type="checkbox"
+                  checked={options.remove_orphans}
+                  disabled={running}
+                  onChange={(e) =>
+                    setOptions((o) => ({
+                      ...o,
+                      remove_orphans: e.target.checked,
+                    }))
+                  }
+                />
+                Exclude orphans
+              </label>
+              <label className="crawl-check">
+                <input
+                  type="checkbox"
+                  checked={hideTraps}
+                  onChange={(event) => {
+                    setHideTraps(event.target.checked);
+                    setStatus(null);
+                    setFrame(null);
+                    setError("");
+                  }}
+                />
+                Hide trap-excluded hosts
+              </label>
+            </div>
+          </details>
+          <button type="submit" disabled={running || busy || !status}>
+            {snapshot ? "Regenerate" : "Generate"}
           </button>
-        )}
-        <span role="status">
-          {running
-            ? status.job.phase
-            : status?.job?.state === "cancelled"
-              ? "Generation cancelled"
-              : snapshot
-                ? `${fmt(snapshot.hosts)} hosts · ${fmt(snapshot.edges)} edges · ${fmt(snapshot.clusters)} clusters`
-                : "No snapshot"}
-          {snapshot?.hidden_hosts > 0 &&
-            ` · ${fmt(snapshot.hidden_hosts)} trap-excluded hosts hidden`}
-        </span>
-        {status?.job?.error && <p role="alert">{status.job.error}</p>}
-      </form>
-      {(error || statusError || tileError) && (
-        <p role="alert" className="crawl-error">
-          {error || statusError || tileError}
-        </p>
-      )}
-      {snapshot && snapshot.format !== 2 && (
-        <p>Regenerate the graph to update its layout.</p>
-      )}
-      {snapshot?.format === 2 && (
-        <>
-          <p className="network-meta">
-            Snapshot: {new Date(snapshot.created).toLocaleString()} · revision{" "}
-            {snapshot.revision}
-            {snapshot.partial ? " · Partial historical links" : ""}
-            {snapshot.options?.fold_repeated_pages
-              ? ` · Folded network · ${fmt(snapshot.raw_hosts)} raw hosts · ${fmt(snapshot.raw_edges)} raw edges`
-              : ""}
-          </p>
-          <div className="network-toolbar">
-            <label>
-              Find host
-              <input
-                aria-label="Find host"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-            </label>
-            <button onClick={() => setCamera({ x: 0.5, y: 0.5, zoom: 1 })}>
-              Reset view
-            </button>
+          {running && (
             <button
-              aria-label="Zoom in"
-              onClick={() =>
-                setCamera((c) => ({
-                  ...c,
-                  zoom: Math.min(10000, c.zoom * 1.5),
-                }))
-              }
+              type="button"
+              onClick={() => call("cancel").catch((e) => setError(e.message))}
             >
-              +
+              Cancel generation
             </button>
-            <button
-              aria-label="Zoom out"
-              onClick={() =>
-                setCamera((c) => ({ ...c, zoom: Math.max(0.5, c.zoom / 1.5) }))
-              }
-            >
-              −
-            </button>
-          </div>
-          {matches.length > 0 && (
-            <ul className="network-matches">
-              {matches.map((h) => (
-                <li key={h.id}>
-                  <button onClick={() => focus(h)}>{h.name}</button>
-                  {h.multiplicity > 1 && (
-                    <span> ×{h.multiplicity} raw edges</span>
-                  )}
-                </li>
-              ))}
-            </ul>
           )}
-          <div className="network-layout">
-            <section>
-              <NetworkCanvas
-                frame={frame}
-                tiles={tiles}
-                onPickPoint={pickPoint}
-                totalHosts={snapshot.hosts}
-                selectedNode={inspection?.host}
-                camera={camera}
-                setCamera={setCamera}
-                selection={selection}
-                onPick={pick}
-                onSize={setSize}
-              />
-              <p role="status">
-                {frame ? `${fmt(frame.hosts)} hosts in view` : "Loading graph…"}
-              </p>
-              <p className="network-legend">
-                Color: community · Size: authority (capped) · Blue: incoming ·
-                Orange: outgoing
-              </p>
-            </section>
-            <aside className="crawl-panel network-inspector">
-              <h2>Host</h2>
-              {inspection ? (
-                <>
-                  <strong className="network-hostname">
-                    {inspection.host.name}
-                  </strong>
-                  <dl>
-                    {[
-                      ["URLs visited", inspection.host.visited],
-                      ["URLs known", inspection.host.known],
-                      ["Incoming", inspection.host.incoming],
-                      ["Outgoing", inspection.host.outgoing],
-                      ["Bridge communities", inspection.host.bridges],
-                      ["Community", inspection.host.community],
-                      ["Authority", inspection.host.authority.toPrecision(5)],
-                    ].map(([label, value]) => (
-                      <React.Fragment key={label}>
-                        <dt>{label}</dt>
-                        <dd>{value}</dd>
-                      </React.Fragment>
-                    ))}
-                  </dl>
-                  {snapshot.options?.fold_repeated_pages && (
-                    <NetworkMembers
-                      call={call}
-                      snapshot={snapshot.id}
-                      hostId={inspection.host.id}
-                    />
-                  )}
-                  <button onClick={() => focus(inspection.host)}>
-                    Center host
-                  </button>
-                  <button onClick={() => pick(null)}>Clear selection</button>
-                  <label>
-                    Connections
-                    <select
-                      aria-label="Connections"
-                      value={direction}
-                      onChange={(e) => {
-                        setDirection(e.target.value);
-                        setOffset(0);
-                      }}
-                    >
-                      <option value="incoming">Incoming</option>
-                      <option value="outgoing">Outgoing</option>
-                    </select>
-                  </label>
-                  <ul>
-                    {inspection.neighbors.map((h) => (
-                      <li key={h.id}>
-                        <button onClick={() => focus(h)}>{h.name}</button>
-                        {h.multiplicity > 1 && (
-                          <span> ×{h.multiplicity} raw edges</span>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                  <div>
-                    <button
-                      disabled={!offset}
-                      onClick={() => setOffset((v) => Math.max(0, v - 200))}
-                    >
-                      Previous
+          <span role="status">
+            {running
+              ? status.job.phase
+              : status?.job?.state === "cancelled"
+                ? "Generation cancelled"
+                : snapshot
+                  ? `${fmt(snapshot.hosts)} hosts · ${fmt(snapshot.edges)} edges · ${fmt(snapshot.clusters)} clusters`
+                  : "No snapshot"}
+            {snapshot?.hidden_hosts > 0 &&
+              ` · ${fmt(snapshot.hidden_hosts)} trap-excluded hosts hidden`}
+          </span>
+          {status?.job?.error && <p role="alert">{status.job.error}</p>}
+        </form>
+        {(error || statusError || tileError) && (
+          <p role="alert" className="crawl-error">
+            {error || statusError || tileError}
+          </p>
+        )}
+        {snapshot && snapshot.format !== 2 && (
+          <p>Regenerate the graph to update its layout.</p>
+        )}
+        {snapshot?.format === 2 && (
+          <>
+            <p className="network-meta">
+              Snapshot: {new Date(snapshot.created).toLocaleString()} · revision{" "}
+              {snapshot.revision}
+              {snapshot.partial ? " · Partial historical links" : ""}
+              {snapshot.options?.fold_repeated_pages
+                ? ` · Folded network · ${fmt(snapshot.raw_hosts)} raw hosts · ${fmt(snapshot.raw_edges)} raw edges`
+                : ""}
+            </p>
+            <div className="network-toolbar">
+              <label>
+                Find host
+                <input
+                  aria-label="Find host"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+              </label>
+              <button onClick={() => setCamera({ x: 0.5, y: 0.5, zoom: 1 })}>
+                Reset view
+              </button>
+              <button
+                aria-label="Zoom in"
+                onClick={() =>
+                  setCamera((c) => ({
+                    ...c,
+                    zoom: Math.min(10000, c.zoom * 1.5),
+                  }))
+                }
+              >
+                +
+              </button>
+              <button
+                aria-label="Zoom out"
+                onClick={() =>
+                  setCamera((c) => ({
+                    ...c,
+                    zoom: Math.max(0.5, c.zoom / 1.5),
+                  }))
+                }
+              >
+                −
+              </button>
+            </div>
+            {matches.length > 0 && (
+              <ul className="network-matches">
+                {matches.map((h) => (
+                  <li key={h.id}>
+                    <button onClick={() => focus(h)}>{h.name}</button>
+                    {h.multiplicity > 1 && (
+                      <span> ×{h.multiplicity} raw edges</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="network-layout">
+              <section>
+                <NetworkCanvas
+                  frame={frame}
+                  tiles={tiles}
+                  onPickPoint={pickPoint}
+                  totalHosts={snapshot.hosts}
+                  selectedNode={inspection?.host}
+                  camera={camera}
+                  setCamera={setCamera}
+                  selection={selection}
+                  onPick={pick}
+                  onSize={setSize}
+                />
+                <p role="status">
+                  {frame
+                    ? `${fmt(frame.hosts)} hosts in view`
+                    : "Loading graph…"}
+                </p>
+                <p className="network-legend">
+                  Color: community · Size: authority (capped) · Blue: incoming ·
+                  Orange: outgoing
+                </p>
+              </section>
+              <aside className="crawl-panel network-inspector">
+                <h2>Host</h2>
+                {inspection ? (
+                  <>
+                    <strong className="network-hostname">
+                      {inspection.host.name}
+                    </strong>
+                    <dl>
+                      {[
+                        ["URLs visited", inspection.host.visited],
+                        ["URLs known", inspection.host.known],
+                        ["Incoming", inspection.host.incoming],
+                        ["Outgoing", inspection.host.outgoing],
+                        ["Bridge communities", inspection.host.bridges],
+                        ["Community", inspection.host.community],
+                        ["Authority", inspection.host.authority.toPrecision(5)],
+                      ].map(([label, value]) => (
+                        <React.Fragment key={label}>
+                          <dt>{label}</dt>
+                          <dd>{value}</dd>
+                        </React.Fragment>
+                      ))}
+                    </dl>
+                    {snapshot.options?.fold_repeated_pages && (
+                      <NetworkMembers
+                        call={call}
+                        snapshot={snapshot.id}
+                        hostId={inspection.host.id}
+                      />
+                    )}
+                    <button onClick={() => focus(inspection.host)}>
+                      Center host
                     </button>
-                    <button
-                      disabled={!inspection.more}
-                      onClick={() => setOffset((v) => v + 200)}
-                    >
-                      Next
-                    </button>
-                  </div>
-                </>
-              ) : (
-                <p>{selection ? "Loading host…" : "Select a host"}</p>
-              )}
-            </aside>
-          </div>
-        </>
-      )}
+                    <button onClick={() => pick(null)}>Clear selection</button>
+                    <label>
+                      Connections
+                      <select
+                        aria-label="Connections"
+                        value={direction}
+                        onChange={(e) => {
+                          setDirection(e.target.value);
+                          setOffset(0);
+                        }}
+                      >
+                        <option value="incoming">Incoming</option>
+                        <option value="outgoing">Outgoing</option>
+                      </select>
+                    </label>
+                    <ul>
+                      {inspection.neighbors.map((h) => (
+                        <li key={h.id}>
+                          <button onClick={() => focus(h)}>{h.name}</button>
+                          {h.multiplicity > 1 && (
+                            <span> ×{h.multiplicity} raw edges</span>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                    <div>
+                      <button
+                        disabled={!offset}
+                        onClick={() => setOffset((v) => Math.max(0, v - 200))}
+                      >
+                        Previous
+                      </button>
+                      <button
+                        disabled={!inspection.more}
+                        onClick={() => setOffset((v) => v + 200)}
+                      >
+                        Next
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <p>{selection ? "Loading host…" : "Select a host"}</p>
+                )}
+              </aside>
+            </div>
+          </>
+        )}
+      </section>
+      <RepeatedFamilies crawlId={crawlId} runId={runId} />
     </main>
   );
 }

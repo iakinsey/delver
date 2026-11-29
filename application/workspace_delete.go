@@ -174,12 +174,19 @@ func (w *Workspace) acceptDeletion(r *CrawlRecord, slot *crawlSlot, revision uin
 	w.background.Add(1)
 	go func() {
 		defer w.background.Done()
+		release, cleanupError := w.holdProtectionCleanup(w.ctx)
+		if release != nil {
+			defer release()
+		}
 		slot.mu.Lock()
 		defer slot.mu.Unlock()
 		w.mu.Lock()
 		op.State = "running"
 		err := w.saveLocked()
 		w.mu.Unlock()
+		if err == nil {
+			err = cleanupError
+		}
 		if err == nil && slot.supervisor != nil {
 			err = stopSupervisor(slot.supervisor)
 			if err == nil {

@@ -1,6 +1,7 @@
 package frontier
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -31,6 +32,7 @@ var ErrCooling = errors.New("origin cooling")
 var ErrTrapExcluded = errors.New("site excluded as crawler trap")
 
 type StoreParams struct {
+	Reclamation         Reclamation          `json:"reclamation"`
 	RepeatedPages       *repetition.Settings `json:"repeated_pages,omitempty"`
 	Traps               *trap.Settings       `json:"traps,omitempty"`
 	ExcludedExtensions  []string             `json:"excluded_extensions,omitempty"`
@@ -78,6 +80,12 @@ func (HTMLReward) Reward(r message.FetcherResponse, unique bool) float64 {
 }
 
 type Store struct {
+	closed           atomic.Bool
+	maintenanceMu    sync.Mutex
+	gcMu             sync.Mutex
+	gcStateMu        sync.Mutex
+	gcState          ReclamationStats
+	nextRetention    time.Time
 	policy           *protection.Policy
 	exclusionPolicy  string
 	hasRepeated      atomic.Bool
@@ -123,6 +131,9 @@ func Normalize(raw, base string) (string, error) {
 	return u.String(), nil
 }
 func OpenStore(p StoreParams) (*Store, error) {
+	if e := p.Reclamation.Resolve(); e != nil {
+		return nil, e
+	}
 	if p.RepeatedPages != nil {
 		if err := p.RepeatedPages.Validate(); err != nil {
 			return nil, err
@@ -215,19 +226,54 @@ func OpenStore(p StoreParams) (*Store, error) {
 	return store, nil
 }
 func (s *Store) SetProtection(p *protection.Policy) { s.policy = p }
-func (s *Store) Close() error                       { s.mu.Lock(); defer s.mu.Unlock(); return s.db.Close() }
+func (s *Store) Close() error {
+	if s.closed.Swap(true) {
+		return nil
+	}
+	s.maintenanceMu.Lock()
+	defer s.maintenanceMu.Unlock()
+	s.gcMu.Lock()
+	defer s.gcMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.db.Close()
+}
 func read(tx *badger.Txn, key string, v interface{}) error {
 	item, err := tx.Get([]byte(key))
 	if err != nil {
 		return err
 	}
-	return item.Value(func(b []byte) error { return json.Unmarshal(b, v) })
+	return item.Value(func(b []byte) error {
+		raw, e := decodeStored(key, b)
+		if e != nil {
+			return e
+		}
+		return json.Unmarshal(raw, v)
+	})
 }
 func write(tx *badger.Txn, key string, v interface{}) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
+	if familyKey(key) {
+		b, err = encodeStored(key, b)
+		if err != nil {
+			return err
+		}
+		if old, e := tx.Get([]byte(key)); e == nil {
+			same := false
+			if e = old.Value(func(raw []byte) error { same = bytes.Equal(raw, b); return nil }); e != nil {
+				return e
+			}
+			if same {
+				return nil
+			}
+		} else if e != badger.ErrKeyNotFound {
+			return e
+		}
+	}
+
 	return tx.Set([]byte(key), b)
 }
 func index(c Candidate) string { return fmt.Sprintf("p/%020d/%s", c.Sequence, c.Request.URI) }
@@ -595,6 +641,9 @@ func (s *Store) Published(c Candidate) error {
 	return s.update(func(tx *badger.Txn) error {
 		var current Candidate
 		if err := read(tx, "u/"+c.Request.URI, &current); err != nil {
+			if err == badger.ErrKeyNotFound && errors.Is(s.policy.Check(c.Request.URI), protection.ErrBlocked) {
+				return nil
+			}
 			return err
 		}
 		if current.State != "reserved" {
@@ -826,10 +875,7 @@ func (s *Store) Cleanup(ctx context.Context, now time.Time) (int, error) {
 	if err != nil {
 		return count, s.storageError(err)
 	}
-	gcErr := s.db.RunValueLogGC(.5)
-	if gcErr != nil && gcErr != badger.ErrNoRewrite {
-		return count, s.storageError(gcErr)
-	}
+
 	s.storageError(nil)
 	return count, nil
 }
@@ -868,6 +914,11 @@ func (s *Store) Counts() (map[string]int64, error) {
 		}
 		return nil
 	})
+	stats := s.ReclamationStats()
+	out["reclamation_passes"] = stats.Passes
+	out["reclamation_files"] = stats.Files
+	out["reclamation_net_bytes"] = stats.ReclaimedBytes
+	out["reclamation_nanoseconds"] = stats.DurationNS
 	return out, err
 }
 

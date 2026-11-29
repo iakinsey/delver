@@ -33,17 +33,34 @@ type List struct {
 	Entries            []Entry   `json:"entries"`
 }
 type Rule struct {
-	ID      string   `json:"id"`
-	Name    string   `json:"name"`
-	Enabled bool     `json:"enabled"`
-	Phrases []string `json:"phrases"`
+	ID           string     `json:"id"`
+	Name         string     `json:"name"`
+	Enabled      bool       `json:"enabled"`
+	Phrases      []string   `json:"phrases"`
+	Mode         string     `json:"mode,omitempty"`
+	Version      int        `json:"version,omitempty"`
+	Groups       [][]string `json:"groups,omitempty"`
+	WindowTokens int        `json:"window_tokens,omitempty"`
+	Exclusions   []string   `json:"exclusions,omitempty"`
 }
 
-func DefaultRules() []Rule {
+func legacyRules() []Rule {
 	return []Rule{
-		{"distribution-material", "Explicit material solicitation", true, []string{"buy child sexual abuse material"}},
-		{"distribution-videos", "Explicit video solicitation", true, []string{"download child sexual abuse videos"}},
+		{ID: "distribution-material", Name: "Explicit material solicitation", Enabled: true, Phrases: []string{"buy child sexual abuse material"}},
+		{ID: "distribution-videos", Name: "Explicit video solicitation", Enabled: true, Phrases: []string{"download child sexual abuse videos"}},
 	}
+}
+func DefaultRules() []Rule {
+	rules := legacyRules()
+	for i := range rules {
+		rules[i].WindowTokens = 32
+		rules[i].Exclusions = starterExclusions()
+	}
+	return append(rules, Rule{ID: "contextual-distribution", Name: "Contextual distribution indicators", Enabled: true, Mode: "context", Version: 2, WindowTokens: 32, Groups: [][]string{
+		{"child", "children", "underage", "preteen", "prepubescent", "toddler"},
+		{"sexual", "sex", "porn", "pornography", "nude", "naked", "hardcore"},
+		{"download", "downloads", "buy", "sale", "videos", "video", "gallery", "galleries", "pictures", "collection", "collections", "stream", "watch"},
+	}, Exclusions: starterExclusions()})
 }
 func NormalizeURL(raw string) (string, error) { return normalizeURL(raw, false) }
 
@@ -143,4 +160,8 @@ func (e Entry) Matches(raw string) bool {
 	u, _ := url.Parse(normal)
 	h := u.Hostname()
 	return h == e.Value || strings.HasSuffix(h, "."+e.Value)
+}
+
+func starterExclusions() []string {
+	return []string{"report", "reporting", "prevention", "prevent", "police", "investigation", "prosecution", "medical", "education", "educational", "awareness", "not", "never"}
 }

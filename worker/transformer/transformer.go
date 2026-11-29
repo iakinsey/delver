@@ -3,7 +3,9 @@ package transformer
 import (
 	"context"
 	"github.com/hashicorp/go-multierror"
+	"github.com/iakinsey/delver/content"
 	"github.com/iakinsey/delver/gateway"
+	"github.com/iakinsey/delver/repetition"
 	"github.com/iakinsey/delver/transformers"
 	"github.com/iakinsey/delver/types"
 	"github.com/iakinsey/delver/worker"
@@ -11,6 +13,9 @@ import (
 )
 
 type transformer struct {
+	bodyFields     []string
+	retainText     bool
+	repeated       *repetition.Settings
 	crawlID, runID string
 	t              []transformers.Transformer
 	search         gateway.SearchGateway
@@ -58,6 +63,15 @@ func (s *transformer) OnMessage(msg types.Message) (interface{}, error) {
 	return s.OnMessageContext(context.Background(), msg)
 }
 func (s *transformer) OnMessageContext(ctx context.Context, msg types.Message) (interface{}, error) {
+	settings := repetition.Default()
+	if s.repeated != nil {
+		settings = *s.repeated
+	}
+	clean, e := content.Message(msg, settings, nil, s.retainText, s.bodyFields...)
+	if e != nil {
+		return nil, e
+	}
+	msg = clean
 	var tErr error
 	var entities []*types.Indexable
 
@@ -97,3 +111,9 @@ func (s *transformer) OnMessageContext(ctx context.Context, msg types.Message) (
 }
 
 func (s *transformer) OnComplete() {}
+
+func (s *transformer) SetContentPolicy(retain bool, settings *repetition.Settings, fields ...string) {
+	s.bodyFields = append([]string{}, fields...)
+	s.retainText = retain
+	s.repeated = settings
+}

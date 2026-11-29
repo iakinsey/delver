@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/iakinsey/delver/application"
+	"github.com/iakinsey/delver/repetition"
 	"github.com/iakinsey/delver/types"
 	"github.com/iakinsey/delver/types/message"
 	"net/http"
@@ -61,7 +62,7 @@ func repeatedHistoryFixture(root string, workspace *application.Workspace) http.
 		var envelope types.Message
 		var c message.CompositeAnalysis
 		for reader.Scan() {
-			if json.Unmarshal(reader.Bytes(), &envelope) == nil && json.Unmarshal(envelope.Message, &c) == nil && c.Success && c.Has("text") {
+			if json.Unmarshal(reader.Bytes(), &envelope) == nil && json.Unmarshal(envelope.Message, &c) == nil && c.Success && (c.Has("text") || c.AnalysisEvidence != nil) {
 				break
 			}
 		}
@@ -86,6 +87,22 @@ func repeatedHistoryFixture(root string, workspace *application.Workspace) http.
 			c.RequestID = types.UUID(envelope.ID)
 			c.Timestamp += 1
 			c.QueuedAt += 1
+			if c.Has("text") {
+				c.AnalysisEvidence = nil
+			} else if c.AnalysisEvidence != nil {
+				var stored repetition.StoredProfile
+				if err = json.Unmarshal(c.AnalysisEvidence.Repeated, &stored); err != nil {
+					break
+				}
+				stored.Profile.Event = string(c.RequestID)
+				stored.Profile.Timestamp = c.Timestamp
+				stored.Profile.QueuedAt = c.QueuedAt
+				c.AnalysisEvidence.Repeated, err = json.Marshal(stored)
+				if err != nil {
+					break
+				}
+				c.AnalysisEvidence.DeliveryID = envelope.ID
+			}
 			envelope.Message, _ = json.Marshal(c)
 			line, _ := json.Marshal(envelope)
 			if _, err = writer.Write(append(line, '\n')); err != nil {

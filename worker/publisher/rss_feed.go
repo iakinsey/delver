@@ -174,6 +174,7 @@ func (s *rssFeedPublisher) getRssUrlsContext(ctx context.Context, feedUri string
 	if res.Request != nil && res.Request.URL != nil {
 		effective = res.Request.URL.String()
 	}
+	var inspector *protection.Inspector
 	if s.policy != nil {
 		release, e := s.policy.Reserve(ctx, limit*2+(64<<10))
 		if e != nil {
@@ -182,11 +183,14 @@ func (s *rssFeedPublisher) getRssUrlsContext(ctx context.Context, feedUri string
 			return
 		}
 		defer release()
-		inspector := s.policy.InspectReader(ctx, source, effective, s.crawlID, s.runID, s.purgeDepth)
+		inspector = s.policy.InspectReader(ctx, source, effective, s.crawlID, s.runID, s.purgeDepth)
 		defer inspector.Close()
 		source = inspector
 	}
 	feed, err := parser.Parse(source)
+	if err == nil && inspector != nil {
+		err = inspector.Finish()
+	}
 
 	if err != nil {
 		if errors.Is(err, protection.ErrBlocked) || errors.Is(s.policy.Check(effective), protection.ErrBlocked) {

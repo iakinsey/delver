@@ -55,36 +55,32 @@ func (w *Workspace) protectionLoop() {
 				}()
 			}
 		}
-		for _, incident := range w.protection.Pending() {
-			if incident.State != "pending" && incident.State != "running" {
-				continue
-			}
-			if e := w.purgeIncident(w.ctx, incident); e != nil {
-				if latest, e := w.protection.PrivateIncident(incident.ID); e == nil {
-					incident = latest
+		pending := w.protection.Pending()
+		if len(pending) == 0 {
+			continue
+		}
+		batch := []protection.Incident{pending[0]}
+		if pending[0].Kind == "restricted" {
+			for _, incident := range pending[1:] {
+				if incident.Kind == "restricted" {
+					batch = append(batch, incident)
 				}
-				if incident.State == "cancelled" {
-					continue
-				}
-				incident.State = "failed"
-				incident.Error = e.Error()
-				if w.ctx.Err() != nil {
-					incident.State = "pending"
-					incident.Error = ""
-				}
-				_ = w.protection.SetIncident(incident)
 			}
 		}
+		ctx, finish, ok := w.startProtectionCleanup()
+		if !ok {
+			continue
+		}
+		if e := w.purgeIncidents(ctx, batch); e != nil {
+			if ctx.Err() != nil {
+				e = ctx.Err()
+			}
+			w.recordProtectionCleanupError(batch, e)
+		}
+		finish()
 	}
 }
-func (w *Workspace) purgeIncident(ctx context.Context, i protection.Incident) error {
-	ctx, finish, e := w.protection.PurgeContext(ctx, i.ID)
-	if e != nil {
-		return e
-	}
-	defer finish()
-	i.State = "running"
-	i.Error = ""
+func (w *Workspace) captureProtectionTargets(ctx context.Context, i protection.Incident) (protection.Incident, error) {
 	if i.Progress == nil {
 		i.Progress = map[string]string{}
 	}
@@ -102,22 +98,22 @@ func (w *Workspace) purgeIncident(ctx context.Context, i protection.Incident) er
 		}
 		w.mu.Unlock()
 		if selected == nil {
-			return fmt.Errorf("detecting run unavailable")
+			return i, fmt.Errorf("detecting run unavailable")
 		}
 		a, e := prepareRunPipeline(w.runRoot(i.CrawlID, i.RunID), *selected)
 		if e != nil {
-			return e
+			return i, e
 		}
 		path := a.Config.API.OperationsPath + ".report.sqlite"
 		_, statErr := os.Stat(path)
 		s, e := report.Open(path, os.IsNotExist(statErr))
 		if e != nil {
-			return e
+			return i, e
 		}
 		targets, revision, partial, e := s.IncomingSites(ctx, i.URL, i.Depth)
 		s.Close()
 		if e != nil {
-			return e
+			return i, e
 		}
 		i.Targets = nil
 		for _, v := range targets {
@@ -131,21 +127,80 @@ func (w *Workspace) purgeIncident(ctx context.Context, i protection.Incident) er
 		i.Partial = partial
 		i.Progress["targets"] = "captured"
 		if e = w.protection.SetIncident(i); e != nil {
-			return e
+			return i, e
 		}
 	}
+	return i, nil
+}
+
+func (w *Workspace) executeProtectionPurge(ctx context.Context, i protection.Incident, persist func(protection.Incident) error) (result error) {
 	i.State = "running"
-	if e := w.protection.SetIncident(i); e != nil {
+	i.Error = ""
+	if i.Cleanup == nil {
+		i.Cleanup = &protection.CleanupProgress{Started: time.Now().UTC()}
+	} else {
+		v := *i.Cleanup
+		i.Cleanup = &v
+	}
+	lastProgress := time.Time{}
+	var progressError error
+	progressCtx, cancelProgress := context.WithCancel(ctx)
+	ctx = progressCtx
+	defer cancelProgress()
+	defer func() {
+		if progressError != nil {
+			result = progressError
+		}
+	}()
+	setPhase := func(phase, destination string) error {
+		if i.Progress == nil {
+			i.Progress = map[string]string{}
+		}
+		if !i.Cleanup.PhaseStarted.IsZero() {
+			i.Progress["timing/"+i.Cleanup.Destination+"/"+i.Cleanup.Phase] = fmt.Sprintf("%.3fs; %d records", time.Since(i.Cleanup.PhaseStarted).Seconds(), i.Cleanup.Processed)
+		}
+		i.Cleanup.PhaseStarted = time.Now().UTC()
+		i.Cleanup.Phase = phase
+		i.Cleanup.Destination = destination
+		i.Cleanup.Processed = 0
+		i.Cleanup.Updated = time.Now().UTC()
+		lastProgress = time.Now()
+		return persist(i)
+	}
+	ctx = protection.WithCleanupReporter(ctx, func(n int64) {
+		i.Cleanup.Processed += n
+		if time.Since(lastProgress) >= time.Second {
+			i.Cleanup.Updated = time.Now().UTC()
+			if e := persist(i); e != nil {
+				progressError = e
+				cancelProgress()
+			}
+			lastProgress = time.Now()
+		}
+	})
+	if e := setPhase("fencing", ""); e != nil {
 		return e
 	}
+
+	w.cancelProtectionAnalyses()
 	fenceCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	e = w.protection.WaitWrites(fenceCtx)
+	e := w.protection.WaitWrites(fenceCtx)
+	if e == nil {
+		e = w.waitReportReaders(fenceCtx)
+	}
 	cancel()
 	if e != nil {
 		return fmt.Errorf("purge write fence: %w", e)
 	}
 	matcher := protection.NewMatcher(i.Entries, i.Targets)
 	match := matcher.Matches
+	flightCtx, finishFlights := context.WithTimeout(ctx, 30*time.Second)
+	err := w.protection.WaitMatching(flightCtx, match)
+	finishFlights()
+	if err != nil {
+		return fmt.Errorf("affected deliveries: %w", err)
+	}
+
 	w.mu.Lock()
 	ids := []string{}
 	for id := range w.records {
@@ -172,10 +227,11 @@ func (w *Workspace) purgeIncident(ctx context.Context, i protection.Incident) er
 		}
 		runs := append([]CrawlRun(nil), r.Runs...)
 		w.mu.Unlock()
+		supervisor := slot.supervisor
+		slot.mu.Unlock()
 		e := func() error {
 			var live *preparedApplication
-			var resume func()
-			s := slot.supervisor
+			s := supervisor
 			if s != nil {
 				s.log.purge(match)
 				s.mu.Lock()
@@ -197,25 +253,7 @@ func (w *Workspace) purgeIncident(ctx context.Context, i protection.Incident) er
 				control.mu.Lock()
 				live = control.prepared
 				control.mu.Unlock()
-				if live != nil {
-					s.mu.Lock()
-					running := s.state.Desired == "running"
-					s.mu.Unlock()
-					if running {
-						resume = func() {
-							if ctx.Err() == nil {
-								_ = control.pause(ctx, false)
-							}
-						}
-						defer resume()
-						drainCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-						e := control.pause(drainCtx, true)
-						cancel()
-						if e != nil {
-							return fmt.Errorf("purge drain: %w", e)
-						}
-					}
-				}
+
 			}
 
 			for _, run := range runs {
@@ -236,6 +274,9 @@ func (w *Workspace) purgeIncident(ctx context.Context, i protection.Incident) er
 					var resources map[string]interface{}
 					if live != nil && s.runID == run.ID {
 						resources = live.resources
+						if e = setPhase("purging", key+"/results"); e != nil {
+							return e
+						}
 						for _, m := range live.workers {
 							if p, ok := m.(interface {
 								PurgeMatching(context.Context, func(string) bool) error
@@ -330,6 +371,21 @@ func (w *Workspace) purgeIncident(ctx context.Context, i protection.Incident) er
 						}
 					}
 
+					ctx := protection.WithCleanupObjects(ctx, func(keys []string) error {
+						for _, key := range keys {
+							for _, res := range resources {
+								if store, ok := res.(objectstore.ObjectStore); ok {
+									if e := ctx.Err(); e != nil {
+										return e
+									}
+									if e := store.Delete(types.UUID(key)); e != nil && !os.IsNotExist(e) {
+										return e
+									}
+								}
+							}
+						}
+						return nil
+					})
 					customWorkers := []ProtectionParticipant{}
 					if live == nil || s.runID != run.ID {
 						for _, wc := range a.Workers {
@@ -357,8 +413,11 @@ func (w *Workspace) purgeIncident(ctx context.Context, i protection.Incident) er
 						}
 					}
 					for name, res := range resources {
+						if e = setPhase("purging", key+"/resource/"+name); e != nil {
+							return e
+						}
 						i.Progress[key+"/resource/"+name] = "purging"
-						if e = w.protection.SetIncident(i); e != nil {
+						if e = persist(i); e != nil {
 							return e
 						}
 						if p, ok := res.(interface {
@@ -369,27 +428,30 @@ func (w *Workspace) purgeIncident(ctx context.Context, i protection.Incident) er
 							}
 						}
 					}
-					retained := map[types.UUID]bool{}
-					for _, res := range resources {
-						if q, ok := res.(interface{ ReferencedObjects() ([]types.UUID, error) }); ok {
-							refs, e := q.ReferencedObjects()
-							if e != nil {
-								return e
+					if live == nil {
+						retained := map[types.UUID]bool{}
+						for _, res := range resources {
+							if q, ok := res.(interface{ ReferencedObjects() ([]types.UUID, error) }); ok {
+								refs, e := q.ReferencedObjects()
+								if e != nil {
+									return e
+								}
+								for _, ref := range refs {
+									retained[ref] = true
+								}
 							}
-							for _, ref := range refs {
-								retained[ref] = true
+						}
+						for _, res := range resources {
+							if o, ok := res.(interface {
+								Reconcile(map[types.UUID]bool) error
+							}); ok {
+								if e = o.Reconcile(retained); e != nil {
+									return e
+								}
 							}
 						}
 					}
-					for _, res := range resources {
-						if o, ok := res.(interface {
-							Reconcile(map[types.UUID]bool) error
-						}); ok {
-							if e = o.Reconcile(retained); e != nil {
-								return e
-							}
-						}
-					}
+
 					for _, wc := range a.Workers {
 						if wc.Type == "jsonl_sink" && (live == nil || s.runID != run.ID) {
 							var p struct {
@@ -419,44 +481,66 @@ func (w *Workspace) purgeIncident(ctx context.Context, i protection.Incident) er
 									return e
 								}
 								i.Progress[key+"/elasticsearch/"+wc.Name] = "verified"
-								if e = w.protection.SetIncident(i); e != nil {
+								if e = persist(i); e != nil {
 									return e
 								}
 							}
 						}
 					}
+					if e = setPhase("purging", key+"/report"); e != nil {
+						return e
+					}
 					reportPath := a.Config.API.OperationsPath + ".report.sqlite"
 					w.cancelAtlases(reportPath)
-					report.Forget(reportPath)
+					if live == nil {
+						report.Forget(reportPath)
+					}
 					report.ForgetAtlas(reportPath + ".atlas.sqlite")
 					report.ForgetAtlas(reportPath + ".atlas.sqlite" + filteredAtlasSuffix)
 					if _, e = os.Stat(reportPath); e == nil {
-						store, e := report.Open(reportPath, false)
+						var store *report.Store
+						owned := false
+						if live != nil && s.runID == run.ID && live.reporting != nil {
+							store = live.reporting
+						} else {
+							store, e = report.Open(reportPath, false)
+							owned = true
+						}
 						if e != nil {
 							return e
 						}
+						closeReport := func() error {
+							if owned {
+								return store.Close()
+							}
+							return nil
+						}
+
 						if e = store.PurgeMatchingHosts(ctx, matcher.MatchesDomain); e != nil {
-							store.Close()
+							closeReport()
 							return e
 						}
 						for _, entry := range i.Entries {
 							if !entry.Domain {
 								if e = store.PurgeURL(ctx, entry.Value); e != nil {
-									store.Close()
+									closeReport()
 									return e
 								}
 							}
 						}
+						if e = setPhase("verifying", key+"/report"); e != nil {
+							return e
+						}
 						if e = store.VerifyPurged(ctx, i.Entries, i.Targets); e != nil {
-							store.Close()
+							closeReport()
 							return e
 						}
 						i.Progress[key+"/report"] = "verified"
-						if e = w.protection.SetIncident(i); e != nil {
-							store.Close()
+						if e = persist(i); e != nil {
+							closeReport()
 							return e
 						}
-						if e = store.Close(); e != nil {
+						if e = closeReport(); e != nil {
 							return e
 						}
 					} else if !os.IsNotExist(e) {
@@ -498,6 +582,9 @@ func (w *Workspace) purgeIncident(ctx context.Context, i protection.Incident) er
 					// Verification is separate from mutation; an incomplete cleanup must never
 					// acquire a completed checkpoint.
 					for name, res := range resources {
+						if e = setPhase("verifying", key+"/resource/"+name); e != nil {
+							return e
+						}
 						if v, ok := res.(interface {
 							VerifyNoMatches(context.Context, func(string) bool) error
 						}); ok {
@@ -506,7 +593,7 @@ func (w *Workspace) purgeIncident(ctx context.Context, i protection.Incident) er
 							}
 						}
 						i.Progress[key+"/resource/"+name] = "verified"
-						if e = w.protection.SetIncident(i); e != nil {
+						if e = persist(i); e != nil {
 							return e
 						}
 					}
@@ -518,11 +605,14 @@ func (w *Workspace) purgeIncident(ctx context.Context, i protection.Incident) er
 							if e = json.Unmarshal(wc.Parameters, &p); e != nil {
 								return e
 							}
+							if e = setPhase("verifying", key+"/results/"+wc.Name); e != nil {
+								return e
+							}
 							if e = protection.VerifyJSONL(ctx, p.Path, match); e != nil {
 								return e
 							}
 							i.Progress[key+"/results/"+wc.Name] = "verified"
-							if e = w.protection.SetIncident(i); e != nil {
+							if e = persist(i); e != nil {
 								return e
 							}
 						}
@@ -552,16 +642,21 @@ func (w *Workspace) purgeIncident(ctx context.Context, i protection.Incident) er
 					return e
 				}
 				i.Progress[key] = "complete"
-				if e = w.protection.SetIncident(i); e != nil {
+				if e = persist(i); e != nil {
 					return e
 				}
 			}
 			return nil
 		}()
-		slot.mu.Unlock()
 		if e != nil {
 			return e
 		}
+	}
+	if progressError != nil {
+		return progressError
+	}
+	if e = setPhase("verifying", "configuration"); e != nil {
+		return e
 	}
 	// Registry snapshots can contain seed URLs and custom pipeline parameters.
 	w.mu.Lock()
@@ -610,7 +705,9 @@ func (w *Workspace) purgeIncident(ctx context.Context, i protection.Incident) er
 	}
 	i.Entries = nil
 	i.State = "completed"
-	return w.protection.SetIncident(i)
+	i.Cleanup.Phase = "completed"
+	i.Cleanup.Updated = time.Now().UTC()
+	return persist(i)
 }
 
 // A slow feed download never holds up incident propagation. Only one scheduled
@@ -677,4 +774,24 @@ func removeProtectionAtlasArtifacts(reportPath string) error {
 		}
 	}
 	return f.Sync()
+}
+
+// Release snapshots and unfinished conversions. Reassessment itself must stay
+// alive to apply its durable outbox and continue independent site review.
+func (w *Workspace) cancelProtectionAnalyses() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for cid, r := range w.records {
+		for _, op := range r.Operations {
+			if op.State != "running" && op.State != "accepted" {
+				continue
+			}
+			if op.Action == "text_prepare" || op.Action == "text_remove" || op.Action == "storage_audit" || op.Action == "history_convert" || op.Action == "repeated_analyze" {
+				if cancel := w.repeatedJobs[cid]; cancel != nil {
+					cancel()
+				}
+				break
+			}
+		}
+	}
 }

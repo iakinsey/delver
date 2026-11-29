@@ -110,3 +110,90 @@ frontier resources opt in with `repeated_pages`; omission keeps the policy off.
 The editor exposes thresholds, observation windows, bounds, admission share,
 family exemptions, and stored-result analysis. See [Repeated pages](repeated-pages.md)
 for defaults, migration, and graph folding.
+
+### Text and n-gram retention
+
+`retain_text_content` is a crawl-level boolean, default `false`. Guided definitions
+and the root `config` object in custom pipelines use the same setting. **Retain
+text content and n-grams** is available in both editors and compiled previews.
+Enabling it permits configured text/ngram outputs; it does not add extractors.
+
+Configured text-dependent extraction runs before the persistence filter. With
+retention disabled, records omit body text, excerpts and plaintext n-grams.
+Titles, URLs, derived extraction results, structural observations and bounded
+hashed similarity fingerprints remain. Versioned `analysis_evidence` records
+current protection assessments and repeated-page profiles with their coverage
+and compatibility settings. Both live processing and historical analysis use
+those observations. Changed protection rules or incompatible profile algorithms
+cannot retrospectively inspect discarded text; coverage is reported unavailable.
+
+Turning retention off changes subsequent writes and replayed deliveries. It does
+not edit existing saved records. The separate, non-destructive **Prepare text
+removal** operation compares every saved observation against evidence replay and
+records resumable comparison receipts. Source changes, policy changes, comparison
+failures and unsupported formats prevent a matching removal certificate.
+
+Custom workers and resources must declare `application.ContentMetadataOnly` when
+retention is disabled. Custom extractors declare `extractors.ContentMetadataOnly`
+or `extractors.ContentBodyOutput`; declared body outputs are removed with built-in
+text and n-grams after dependent extraction. A body-output extractor's registered
+name must match its output name. These declarations extend the existing registry;
+undeclared implementations are rejected during preparation.
+
+Workspace registry format 3 prevents earlier binaries from silently reopening a
+workspace with the new retention semantics. Migration preserves historical
+configuration snapshots and a private copy of the previous registry.
+
+Custom workers/resources that require historical plaintext declare
+`application.ContentRequiresPlaintext`; preparation rejects them when retention
+is off. A `ContentMetadataOnly` participant must operate on stripped analysis
+records and persist metadata only. Extractor body-output declarations are saved
+with evidence so removing an extractor from a later pipeline cannot hide its
+previously declared plaintext output.
+
+The **Storage maintenance** controls separate preparation from **Remove text and
+n-grams**. Preparation streams saved records and durable queue receipts, compares
+full-text/evidence observations, and records completion only after every source
+has been checked. Detector-state replay is covered by controlled regression tests;
+preparation does not rebuild the entire production detector database. It never
+removes retained outputs. Removal requires the preparation ID, confirmation,
+and verified inventory of project recovery copies. Incomplete copy proofs,
+changed sources, incompatible settings, and unsupported formats stop removal.
+Removal checks every record against its comparison receipt before rewriting and
+verifies the rewritten records. Existing completed full-state replay certificates
+remain supported; record-parity completion does not claim a full-state replay.
+Plain histories remain plain; segmented histories retain their format. Records
+keep their delivery identities when source generations and offsets change.
+
+Offline copies use the existing maintenance binary:
+
+```sh
+go build -o build/delver-maintenance ./cmd/delver-maintenance
+./build/delver-maintenance -mode prepare-text-copy -copy /absolute/project/backup.tar \
+  -format tar -retention-spec /private/copy-spec.json -evidence /private/comparison.sqlite
+./build/delver-maintenance -mode remove-text-copy -apply -copy /absolute/project/backup.tar \
+  -format tar -retention-spec /private/copy-spec.json -evidence /private/comparison.sqlite \
+  -preparation /private/prepared-copy.json -gate /private/complete-comparison-gate.json
+```
+
+The spec captures the crawl/run, original owning source path, configuration and
+rule digests, exact rules, repeated-page settings, and declared body outputs. The
+gate contains the matching completed run comparison and all copy preparations.
+Metadata-only copies are inspected without rewriting them. Unknown members or
+ownership prevent verification. Generated specs, proofs and comparison databases
+are private runtime evidence, not repository files.
+
+Text-retention preparation does not suppress restricted-content enforcement. A detected indicator still invokes the configured quarantine and purge; changed sources require a new preparation.
+
+Offline frontier copies are checked using their current logical snapshot.
+Copies with obsolete indexed versions require a verified compact replacement
+before cleanup is certified. Compaction uses the same key/value/TTL digest check
+as queue maintenance and runs only after the complete deletion gate. Unreadable
+current values and unknown namespaces prevent verification.
+
+Stored-content reassessment blocks detected sites immediately and captures each
+incident’s own purge targets before deleting graph data. Physical cleanup waits
+for the assessment read phase, then processes waiting restricted-content targets
+in a shared pass. Incidents retain separate rules and target sets. Retrying a
+failed shared pass also retries its failed members; completed incidents are not
+reopened. Cancellation and restart preserve pending cleanup.

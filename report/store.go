@@ -201,6 +201,10 @@ func Open(path string, partial bool) (*Store, error) {
 			db.Close()
 			return nil, e
 		}
+		if e = s.ensureRecords(); e != nil {
+			db.Close()
+			return nil, e
+		}
 		success = true
 		return s, nil
 	}
@@ -235,6 +239,10 @@ func Open(path string, partial bool) (*Store, error) {
 		db.Close()
 		return nil, e
 	}
+	if e = s.ensureRecords(); e != nil {
+		db.Close()
+		return nil, e
+	}
 	success = true
 	return s, nil
 }
@@ -242,45 +250,58 @@ func (s *Store) Close() error {
 	s.closeOnce.Do(func() { s.closeErr = s.db.Close(); releaseWriter(s.path, s.writer) })
 	return s.closeErr
 }
-func hostID(ctx context.Context, tx *sql.Tx, name string, caches ...map[string]int64) (int64, error) {
+func hostID(ctx context.Context, tx *sql.Tx, name string, caches ...*writeCache) (int64, error) {
 	if len(caches) > 0 {
-		if id, ok := caches[0][name]; ok {
+		if id, ok := caches[0].hosts[name]; ok {
 			return id, nil
 		}
 	}
-	if _, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO hosts(name) VALUES(?)", name); e != nil {
+	if _, e := execWrite(ctx, tx, "INSERT OR IGNORE INTO hosts(name) VALUES(?)", caches, name); e != nil {
 		return 0, e
 	}
 	var id int64
-	e := tx.QueryRowContext(ctx, "SELECT id FROM hosts WHERE name=?", name).Scan(&id)
+	var e error
+	if len(caches) > 0 {
+		stmt, err := cachedStmt(ctx, tx, "SELECT id FROM hosts WHERE name=?", caches)
+		if err != nil {
+			return 0, err
+		}
+		e = stmt.QueryRowContext(ctx, name).Scan(&id)
+	} else {
+		e = tx.QueryRowContext(ctx, "SELECT id FROM hosts WHERE name=?", name).Scan(&id)
+	}
 	if e == nil {
-		_, e = tx.ExecContext(ctx, "INSERT OR IGNORE INTO site_hosts(host,site) VALUES(?,?)", id, site.Key(name))
+		_, e = execWrite(ctx, tx, "INSERT OR IGNORE INTO site_hosts(host,site) VALUES(?,?)", caches, id, site.Key(name))
 	}
 	if e == nil && len(caches) > 0 {
-		caches[0][name] = id
+		caches[0].hosts[name] = id
 	}
 	return id, e
 }
-func recordURL(ctx context.Context, tx *sql.Tx, raw string, received bool, caches ...map[string]int64) (int64, error) {
+func recordURL(ctx context.Context, tx *sql.Tx, raw string, received bool, caches ...*writeCache) (int64, error) {
 	uri, name, e := Normalize(raw)
 	if e != nil {
 		return 0, e
 	}
+	return recordNormalizedURL(ctx, tx, uri, name, received, caches...)
+}
+func recordNormalizedURL(ctx context.Context, tx *sql.Tx, uri, name string, received bool, caches ...*writeCache) (int64, error) {
 	id, e := hostID(ctx, tx, name, caches...)
 	if e != nil {
 		return 0, e
 	}
 	hash := sha256.Sum256([]byte(uri))
-	if _, e = tx.ExecContext(ctx, "INSERT OR IGNORE INTO urls(key,host) VALUES(?,?)", hash[:], id); e != nil {
+	if _, e = execWrite(ctx, tx, "INSERT OR IGNORE INTO urls(key,host) VALUES(?,?)", caches, hash[:], id); e != nil {
 		return 0, e
 	}
 	if received {
-		_, e = tx.ExecContext(ctx, "UPDATE urls SET responded=1 WHERE key=? AND responded=0", hash[:])
+		_, e = execWrite(ctx, tx, "UPDATE urls SET responded=1 WHERE key=? AND responded=0", caches, hash[:])
 	}
 	return id, e
 }
-func (s *Store) SetProtection(p *protection.Policy) { s.policy = p }
-func (s *Store) Discover(ctx context.Context, urls []URL) error {
+func (s *Store) SetProtection(p *protection.Policy)             { s.policy = p }
+func (s *Store) Discover(ctx context.Context, urls []URL) error { return s.discover(ctx, urls, nil) }
+func (s *Store) discover(ctx context.Context, urls []URL, record *SavedRecord) error {
 	if e := s.policy.HealthError(); e != nil {
 		return e
 	}
@@ -305,12 +326,18 @@ func (s *Store) Discover(ctx context.Context, urls []URL) error {
 	}
 	urls = filtered
 
-	for start := 0; start < len(urls); start += 2048 {
+	for start := 0; start < len(urls) || start == 0 && record != nil; start += 2048 {
 		end := start + 2048
 		if end > len(urls) {
 			end = len(urls)
 		}
 		uris := []string{}
+		if start == 0 && record != nil {
+			uris = append(uris, record.URI)
+			if record.Redirect != "" {
+				uris = append(uris, record.Redirect)
+			}
+		}
 		for _, u := range urls[start:end] {
 			uris = append(uris, u.URI)
 			if u.Origin != "" {
@@ -319,14 +346,16 @@ func (s *Store) Discover(ctx context.Context, urls []URL) error {
 		}
 		if e := s.policy.GuardMany(uris, func() error {
 			return s.batch(ctx, func(tx *sql.Tx) error {
-				hosts := map[string]int64{}
+				cache := newWriteCache()
+				defer cache.close()
 				origins := map[string]int64{}
 				edges := map[[2]int64]bool{}
 				for _, u := range urls[start:end] {
-					if _, _, e := Normalize(u.URI); e != nil {
+					uri, name, err := Normalize(u.URI)
+					if err != nil {
 						continue
 					}
-					target, e := recordURL(ctx, tx, u.URI, false, hosts)
+					target, e := recordNormalizedURL(ctx, tx, uri, name, false, cache)
 					if e != nil {
 						return e
 					}
@@ -339,7 +368,7 @@ func (s *Store) Discover(ctx context.Context, urls []URL) error {
 						if err != nil {
 							continue
 						}
-						source, err = hostID(ctx, tx, name, hosts)
+						source, err = hostID(ctx, tx, name, cache)
 						if err != nil {
 							return err
 						}
@@ -348,10 +377,13 @@ func (s *Store) Discover(ctx context.Context, urls []URL) error {
 					pair := [2]int64{source, target}
 					if source != target && !edges[pair] {
 						edges[pair] = true
-						if _, e = tx.ExecContext(ctx, "INSERT OR IGNORE INTO edges(source,target) VALUES(?,?)", source, target); e != nil {
+						if _, e = execWrite(ctx, tx, "INSERT OR IGNORE INTO edges(source,target) VALUES(?,?)", []*writeCache{cache}, source, target); e != nil {
 							return e
 						}
 					}
+				}
+				if start == 0 && record != nil {
+					return s.insertRecord(ctx, tx, *record, cache)
 				}
 				return nil
 			})
@@ -469,31 +501,60 @@ func (s *Store) Import(ctx context.Context, events []Event) error {
 		if end > len(events) {
 			end = len(events)
 		}
-		if e := s.batch(ctx, func(tx *sql.Tx) error {
-			for _, v := range events[start:end] {
-				if _, _, e := Normalize(v.URI); e != nil {
+		filtered := []Event{}
+		uris := []string{}
+		for _, event := range events[start:end] {
+			blocked := false
+			for _, uri := range []string{event.URI, event.Origin} {
+				if uri == "" {
 					continue
 				}
-				target, e := recordURL(ctx, tx, v.URI, v.Status >= 100 && v.Status <= 599)
-				if e != nil {
-					return e
+				if err := s.policy.Check(uri); errors.Is(err, protection.ErrBlocked) {
+					blocked = true
+				} else if err != nil {
+					return err
 				}
-				if v.Origin != "" {
-					_, name, e := Normalize(v.Origin)
-					if e == nil {
-						source, e := hostID(ctx, tx, name)
-						if e != nil {
-							return e
-						}
-						if source != target {
-							if _, e = tx.ExecContext(ctx, "INSERT OR IGNORE INTO edges(source,target) VALUES(?,?)", source, target); e != nil {
+			}
+			if !blocked {
+				filtered = append(filtered, event)
+				uris = append(uris, event.URI)
+				if event.Origin != "" {
+					uris = append(uris, event.Origin)
+				}
+			}
+		}
+		if len(filtered) == 0 {
+			continue
+		}
+		if e := s.policy.GuardMany(uris, func() error {
+			return s.batch(ctx, func(tx *sql.Tx) error {
+				cache := newWriteCache()
+				defer cache.close()
+				for _, v := range filtered {
+					if _, _, e := Normalize(v.URI); e != nil {
+						continue
+					}
+					target, e := recordURL(ctx, tx, v.URI, v.Status >= 100 && v.Status <= 599, cache)
+					if e != nil {
+						return e
+					}
+					if v.Origin != "" {
+						_, name, e := Normalize(v.Origin)
+						if e == nil {
+							source, e := hostID(ctx, tx, name, cache)
+							if e != nil {
 								return e
+							}
+							if source != target {
+								if _, e = execWrite(ctx, tx, "INSERT OR IGNORE INTO edges(source,target) VALUES(?,?)", []*writeCache{cache}, source, target); e != nil {
+									return e
+								}
 							}
 						}
 					}
 				}
-			}
-			return nil
+				return nil
+			})
 		}); e != nil {
 			return e
 		}
@@ -513,4 +574,16 @@ func (s *Store) Checkpoint(ctx context.Context, key, value string) error {
 	defer s.write.Unlock()
 	_, e := s.db.ExecContext(ctx, "INSERT INTO progress(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, value)
 	return e
+}
+
+// Checkpoints publishes related import cursors and coverage in one transaction.
+func (s *Store) Checkpoints(ctx context.Context, values map[string]string) error {
+	return s.batch(ctx, func(tx *sql.Tx) error {
+		for key, value := range values {
+			if _, err := tx.ExecContext(ctx, "INSERT INTO progress(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, value); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

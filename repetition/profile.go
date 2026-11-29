@@ -70,15 +70,19 @@ func (s Settings) Validate() error {
 	return nil
 }
 
+// ProfileVersion invalidates classifications whose content ownership rules differ.
+const ProfileVersion = 3
+
 type Profile struct {
-	URI          string          `json:"uri"`
-	Site         string          `json:"site"`
-	Event        string          `json:"event"`
-	Timestamp    int64           `json:"timestamp"`
-	QueuedAt     int64           `json:"queued_at"`
-	Structure    trap.HashVector `json:"structure"`
-	Text         trap.HashVector `json:"text"`
-	Destinations trap.HashVector `json:"destinations"`
+	RequestedURI string            `json:"requested_uri,omitempty"`
+	URI          string            `json:"uri"`
+	Site         string            `json:"site"`
+	Event        string            `json:"event"`
+	Timestamp    int64             `json:"timestamp"`
+	QueuedAt     int64             `json:"queued_at"`
+	Structure    trap.HashVector   `json:"structure"`
+	Text         trap.HashVector   `json:"text"`
+	Destinations DestinationVector `json:"destinations"`
 }
 
 var addresses = regexp.MustCompile(`(?i)https?://[^\s<>"']+|[\pL\pN][\pL\pN.\-]*\.[\pL][\pL\pN.\-]*`)
@@ -86,12 +90,33 @@ var addresses = regexp.MustCompile(`(?i)https?://[^\s<>"']+|[\pL\pN][\pL\pN.\-]*
 // Build never returns a truncated profile. Bounds failures are explicit and
 // leave the page unclassified. Text has already passed normal protection.
 func Build(c message.CompositeAnalysis, links []string, s Settings) (Profile, string) {
+	if c.AnalysisEvidence != nil {
+		p, reason, e := ReplayEvidence(c, s)
+		if e != nil {
+			if _, available := c.Features[features.TextField].(string); available {
+				c.AnalysisEvidence = nil
+				return Build(c, links, s)
+			}
+			return Profile{URI: c.URI, Site: site.Key(c.URI), Event: string(c.RequestID), Timestamp: c.Timestamp, QueuedAt: c.QueuedAt}, "evidence_unavailable"
+		}
+		return p, reason
+	}
+
 	p := Profile{URI: c.URI, Site: site.Key(c.URI), Event: string(c.RequestID), Timestamp: c.Timestamp, QueuedAt: c.QueuedAt}
 	if p.Site == "" {
 		return p, "invalid_uri"
 	}
-	if c.EffectiveURI != "" && site.Key(c.EffectiveURI) != p.Site {
-		return p, "redirected"
+	// Extracted features describe the final response, never an unobserved
+	// redirector's page. Attribute them to its exact final host and canonical
+	// site; many redirectors cannot manufacture independent-site evidence.
+	if c.EffectiveURI != "" && c.EffectiveURI != c.URI {
+		u, err := url.Parse(c.EffectiveURI)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+			return p, "invalid_effective_uri"
+		}
+		p.RequestedURI = c.URI
+		p.URI = c.EffectiveURI
+		p.Site = site.Key(c.EffectiveURI)
 	}
 	if !c.Success || c.HTTPCode < 200 || c.HTTPCode >= 300 {
 		return p, "unsuccessful"

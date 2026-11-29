@@ -54,42 +54,45 @@ export function useNetworkTiles(
   reconnect,
 ) {
   const cache = useRef(new Map());
+  const scheduler = useRef({
+    active: new Map(),
+    wanted: new Map(),
+    mounted: false,
+  });
   const [version, setVersion] = useState(0),
     [error, setError] = useState("");
   const id = snapshot?.id,
     format = snapshot?.format;
   useEffect(() => {
+    const state = scheduler.current;
+    state.mounted = true;
+    const generation = {};
+    state.generation = generation;
+    state.wanted.clear();
+    for (const work of state.active.values()) work.ctrl.abort();
     cache.current.clear();
     setError("");
-  }, [id]);
-  useEffect(() => {
-    if (!id || format !== 2) return;
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => {
-      const requests = tileRequests(camera, size.width, size.height);
-      const jobs = [];
-      for (const tile of requests) {
-        // A neutral overview remains available when changing the selection.
-        for (const host of tile.z === 0 && selected
-          ? [0, selected]
-          : [selected || 0]) {
-          const key = `${id}:${tile.z}:${tile.x}:${tile.y}:${host}`;
-          const previous = cache.current.get(key);
-          if (previous) {
-            cache.current.delete(key);
-            cache.current.set(key, previous);
-          } else jobs.push({ ...tile, host, key });
-        }
-      }
-      let cursor = 0;
-      async function worker() {
-        while (!ctrl.signal.aborted && cursor < jobs.length) {
-          const job = jobs[cursor++];
+    state.pump = () => {
+      if (!state.mounted) return;
+      for (const [key, job] of state.wanted) {
+        if (state.active.size >= 3) break;
+        if (cache.current.has(key) || state.active.has(key) || job.started)
+          continue;
+        job.started = true;
+        const ctrl = new AbortController();
+        const work = { ctrl, job };
+        state.active.set(key, work);
+        const current = () =>
+          state.mounted &&
+          !ctrl.signal.aborted &&
+          state.generation === job.generation &&
+          state.wanted.get(key) === job;
+        (async () => {
           try {
-            const data = await call(
+            const data = await job.call(
               "tile",
               {
-                snapshot: id,
+                snapshot: job.id,
                 z: job.z,
                 x: job.x,
                 y: job.y,
@@ -97,32 +100,80 @@ export function useNetworkTiles(
               },
               ctrl.signal,
             );
-            if (ctrl.signal.aborted) return;
+            if (!current()) return;
             const image = await new Promise((resolve, reject) => {
               const img = new Image();
               img.onload = () => resolve(img);
               img.onerror = () => reject(Error("Graph tile decoding failed"));
               img.src = `data:image/png;base64,${data.png}`;
             });
-            if (ctrl.signal.aborted) return;
-            cache.current.set(job.key, { ...job, image, snapshot: id });
-            while (cache.current.size > 48) {
-              const key = cache.current.keys().next().value;
-              cache.current.delete(key);
-            }
+            if (!current()) return;
+            cache.current.set(key, { ...job, image, snapshot: job.id });
+            while (cache.current.size > 48)
+              cache.current.delete(cache.current.keys().next().value);
             setVersion((v) => v + 1);
             setError("");
           } catch (e) {
-            if (!ctrl.signal.aborted) setError(e.message);
+            if (current()) setError(e.message);
+          } finally {
+            if (state.active.get(key) === work) state.active.delete(key);
+            state.pump();
+          }
+        })();
+      }
+    };
+    return () => {
+      state.mounted = false;
+      state.wanted.clear();
+      for (const work of state.active.values()) work.ctrl.abort();
+    };
+  }, [call, id, format, reconnect]);
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      const state = scheduler.current;
+      const wanted = new Map();
+      if (id && format === 2)
+        for (const tile of tileRequests(camera, size.width, size.height)) {
+          // Keep the neutral overview while a different selection loads.
+          for (const host of tile.z === 0 && selected
+            ? [0, selected]
+            : [selected || 0]) {
+            const key = `${id}:${tile.z}:${tile.x}:${tile.y}:${host}`;
+            const previous = cache.current.get(key);
+            if (previous) {
+              cache.current.delete(key);
+              cache.current.set(key, previous);
+            }
+            const active = state.active.get(key);
+            const old = state.wanted.get(key);
+            // Needed requests survive camera changes. Aborted requests still
+            // occupy their slot until settled, then their replacement can start.
+            wanted.set(
+              key,
+              active &&
+                !active.ctrl.signal.aborted &&
+                active.job.generation === state.generation
+                ? active.job
+                : old && !old.started
+                  ? old
+                  : {
+                      ...tile,
+                      host,
+                      key,
+                      id,
+                      call,
+                      generation: state.generation,
+                      started: false,
+                    },
+            );
           }
         }
-      }
-      for (let i = 0; i < 3; i++) worker();
+      state.wanted = wanted;
+      for (const [key, work] of state.active)
+        if (!wanted.has(key)) work.ctrl.abort();
+      state.pump();
     }, 100);
-    return () => {
-      clearTimeout(timer);
-      ctrl.abort();
-    };
+    return () => clearTimeout(timer);
   }, [call, id, format, camera, size, selected, reconnect]);
   const tiles = selectDrawTiles(
     cache.current.values(),

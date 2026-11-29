@@ -28,10 +28,8 @@ func (w *Workspace) withRepeatedStore(ctx context.Context, r *CrawlRecord, slot 
 	if selected == nil {
 		return fmt.Errorf("run required")
 	}
-	a, err := prepareRunPipeline(w.runRoot(r.ID, selected.ID), *selected)
-	if err != nil {
-		return err
-	}
+	path := savedRunReportPath(w.runRoot(r.ID, selected.ID), *selected)
+	var err error
 	var store *frontier.Store
 	if slot.supervisor != nil && slot.supervisor.runID == selected.ID && slot.supervisor.control != nil {
 		c := slot.supervisor.control
@@ -49,6 +47,11 @@ func (w *Workspace) withRepeatedStore(ctx context.Context, r *CrawlRecord, slot 
 		c.mu.Unlock()
 	}
 	if store == nil {
+		a, prepareErr := prepareRunPipeline(w.runRoot(r.ID, selected.ID), *selected)
+		if prepareErr != nil {
+			return prepareErr
+		}
+		path = a.Config.API.OperationsPath + ".report.sqlite"
 		for _, resource := range a.Resources {
 			if resource.Type != "frontier_store" {
 				continue
@@ -69,7 +72,6 @@ func (w *Workspace) withRepeatedStore(ctx context.Context, r *CrawlRecord, slot 
 	if store == nil {
 		return fmt.Errorf("crawl has no supported frontier")
 	}
-	path := a.Config.API.OperationsPath + ".report.sqlite"
 	_, statErr := os.Stat(path)
 	ledger, err := report.Open(path, os.IsNotExist(statErr))
 	if err != nil {

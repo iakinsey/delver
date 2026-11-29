@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/dgraph-io/badger/v3"
+	"github.com/iakinsey/delver/protection"
 	"github.com/iakinsey/delver/site"
 	"github.com/iakinsey/delver/types/features"
 	"github.com/iakinsey/delver/types/message"
@@ -26,6 +27,20 @@ type GatewayCluster struct {
 // ObserveGateway checks successful analysis from both seeds and discoveries.
 // One distinct normalized destination must account for every usable link.
 func (s *Store) ObserveGateway(ctx context.Context, c message.CompositeAnalysis, links features.URIs) (bool, error) {
+	p := s.params.Traps
+	if p == nil || !p.Enabled || !c.Success || c.HTTPCode < 200 || c.HTTPCode >= 300 {
+		return false, nil
+	}
+	var blocked bool
+	err := s.policy.GuardMany([]string{c.URI, c.EffectiveURI}, func() error {
+		var e error
+		blocked, e = s.observeGateway(ctx, c, links)
+		return e
+	})
+	return blocked, err
+}
+
+func (s *Store) observeGateway(ctx context.Context, c message.CompositeAnalysis, links features.URIs) (bool, error) {
 	p := s.params.Traps
 	if p == nil || !p.Enabled || !c.Success || c.HTTPCode < 200 || c.HTTPCode >= 300 {
 		return false, nil
@@ -55,6 +70,13 @@ func (s *Store) ObserveGateway(ctx context.Context, c message.CompositeAnalysis,
 	}
 	if destination == "" {
 		return false, nil
+	}
+	if e := s.policy.Check(destination); e != nil {
+		if e == protection.ErrBlocked {
+			// Skip this family observation, not the source's other discoveries.
+			return false, nil
+		}
+		return false, e
 	}
 	var a features.Adversarial
 	if !c.LoadPermissive(features.AdversarialField, &a) || a.Structure == nil {

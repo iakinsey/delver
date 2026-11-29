@@ -20,6 +20,10 @@ const atlasTileSize = 512
 const atlasTileBytes = 32 * 1024 * 1024
 
 var atlasTilePermits = make(chan struct{}, 2)
+
+// Cache validation has a separate bounded read budget, so cached tiles do not
+// queue behind PNG rendering. Waiting renders hold no SQLite connections.
+var atlasTileReadPermits = make(chan struct{}, 2)
 var atlasTiles = struct {
 	sync.Mutex
 	order  *list.List
@@ -98,19 +102,14 @@ func atlasInfoTx(ctx context.Context, tx *sql.Tx, snapshot string) (info AtlasIn
 	return
 }
 
-func buildAtlasRaster(ctx context.Context, db *sql.DB, info AtlasInfo, progress func(string)) error {
+func buildAtlasRasterTx(ctx context.Context, tx *sql.Tx, info AtlasInfo, progress func(string)) error {
 	progress("Indexing network geometry")
-	_, e := db.ExecContext(ctx, `CREATE VIRTUAL TABLE edge_spatial USING rtree(id,minx,maxx,miny,maxy); INSERT INTO edge_spatial SELECT e.rowid,min(a.x,b.x),max(a.x,b.x),min(a.y,b.y),max(a.y,b.y) FROM edges e JOIN nodes a ON a.id=e.source JOIN nodes b ON b.id=e.target; CREATE INDEX node_authority ON nodes(rank DESC,id); CREATE TABLE tiles(z INTEGER,x INTEGER,y INTEGER,png BLOB,PRIMARY KEY(z,x,y)) WITHOUT ROWID;`)
+	_, e := tx.ExecContext(ctx, `CREATE VIRTUAL TABLE edge_spatial USING rtree(id,minx,maxx,miny,maxy); INSERT INTO edge_spatial SELECT e.rowid,min(a.x,b.x),max(a.x,b.x),min(a.y,b.y),max(a.y,b.y) FROM edges e JOIN nodes a ON a.id=e.source JOIN nodes b ON b.id=e.target; CREATE INDEX node_authority ON nodes(rank DESC,id); CREATE TABLE tiles(z INTEGER,x INTEGER,y INTEGER,png BLOB,PRIMARY KEY(z,x,y)) WITHOUT ROWID;`)
 	if e != nil {
 		return e
 	}
 	progress("Rendering network overview")
-	tx, e := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if e != nil {
-		return e
-	}
 	img, e := renderAtlasTile(ctx, tx, info, AtlasTileRequest{}, nil)
-	tx.Rollback()
 	if e != nil {
 		return e
 	}
@@ -118,21 +117,85 @@ func buildAtlasRaster(ctx context.Context, db *sql.DB, info AtlasInfo, progress 
 	if e = png.Encode(&b, img); e != nil {
 		return e
 	}
-	_, e = db.ExecContext(ctx, "INSERT INTO tiles VALUES(0,0,0,?)", b.Bytes())
+	_, e = tx.ExecContext(ctx, "INSERT INTO tiles VALUES(0,0,0,?)", b.Bytes())
 	return e
 }
+
+// atlasTileKeys keeps highlighted output in the same byte/entry-bounded LRU
+// as neutral tiles. ForgetAtlas invalidates both using the path prefix.
+func atlasTileKeys(path string, o AtlasTileRequest) (string, string) {
+	base := fmt.Sprintf("%s:%s:%d:%d:%d", path, o.Snapshot, o.Z, o.X, o.Y)
+	if o.SelectedHost == 0 {
+		return base, base
+	}
+	return base, fmt.Sprintf("%s:host:%d", base, o.SelectedHost)
+}
+
+func lookupAtlasTile(ctx context.Context, path string, o AtlasTileRequest, epoch uint64) ([]byte, error) {
+	select {
+	case atlasTileReadPermits <- struct{}{}:
+		defer func() { <-atlasTileReadPermits }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	db, err := openAtlas(path)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if _, err = atlasInfoTx(ctx, tx, o.Snapshot); err != nil {
+		return nil, err
+	}
+	_, key := atlasTileKeys(path, o)
+	data := cachedAtlasTile(key)
+	if data == nil && o.Z == 0 && o.SelectedHost == 0 {
+		err = tx.QueryRowContext(ctx, "SELECT png FROM tiles WHERE z=0 AND x=0 AND y=0").Scan(&data)
+		if err == nil {
+			cacheAtlasTile(key, data, path, epoch)
+		}
+	}
+	return data, err
+}
+
 func AtlasTile(ctx context.Context, path string, o AtlasTileRequest) (out AtlasTileImage, err error) {
-	atlasTiles.Lock()
-	epoch := atlasTiles.epochs[path]
-	atlasTiles.Unlock()
+	epoch := AtlasEpoch(path)
+	defer func() {
+		if err == nil {
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			} else if epoch != AtlasEpoch(path) {
+				err = fmt.Errorf("graph invalidated by protection cleanup")
+			}
+			if err != nil {
+				out = AtlasTileImage{}
+			}
+		}
+	}()
 	if o.Z < 0 || o.Z > 16 || o.X < 0 || o.Y < 0 || o.X >= 1<<uint(o.Z) || o.Y >= 1<<uint(o.Z) || o.SelectedHost < 0 {
 		return out, fmt.Errorf("invalid graph tile")
+	}
+	out = AtlasTileImage{Snapshot: o.Snapshot, Z: o.Z, X: o.X, Y: o.Y}
+	data, e := lookupAtlasTile(ctx, path, o, epoch)
+	if e != nil {
+		return out, e
+	}
+	if data != nil {
+		out.PNG = data
+		return out, nil
 	}
 	select {
 	case atlasTilePermits <- struct{}{}:
 		defer func() { <-atlasTilePermits }()
 	case <-ctx.Done():
 		return out, ctx.Err()
+	}
+	if epoch != AtlasEpoch(path) {
+		return out, fmt.Errorf("graph invalidated by protection cleanup")
 	}
 	db, e := openAtlas(path)
 	if e != nil {
@@ -148,8 +211,12 @@ func AtlasTile(ctx context.Context, path string, o AtlasTileRequest) (out AtlasT
 	if e != nil {
 		return out, e
 	}
-	out = AtlasTileImage{Snapshot: info.ID, Z: o.Z, X: o.X, Y: o.Y}
-	key := fmt.Sprintf("%s:%s:%d:%d:%d", path, info.ID, o.Z, o.X, o.Y)
+	key, selectedKey := atlasTileKeys(path, o)
+	// Another request may have filled the cache while this render was queued.
+	if data := cachedAtlasTile(selectedKey); data != nil {
+		out.PNG = data
+		return out, nil
+	}
 	base := cachedAtlasTile(key)
 	if base == nil {
 		if o.Z == 0 {
@@ -193,6 +260,7 @@ func AtlasTile(ctx context.Context, path string, o AtlasTileRequest) (out AtlasT
 		return out, e
 	}
 	out.PNG = b.Bytes()
+	cacheAtlasTile(selectedKey, out.PNG, path, epoch)
 	return out, nil
 }
 
@@ -433,4 +501,16 @@ func AtlasEpoch(path string) uint64 {
 	atlasTiles.Lock()
 	defer atlasTiles.Unlock()
 	return atlasTiles.epochs[path]
+}
+
+func buildAtlasRaster(ctx context.Context, db *sql.DB, info AtlasInfo, progress func(string)) error {
+	tx, e := db.BeginTx(ctx, nil)
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
+	if e = buildAtlasRasterTx(ctx, tx, info, progress); e != nil {
+		return e
+	}
+	return tx.Commit()
 }

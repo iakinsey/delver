@@ -10,9 +10,10 @@ export default function CrawlNavigation({ crawlId, active }) {
   return (
     <nav className="crawl-actions" aria-label="Crawl views">
       {[
-        ["Crawl", root],
-        ["Reports", `${root}/report${query}`],
-        ["Graph", `${root}/network${query}`],
+        ["Crawl", `${root}${query}`],
+        ["Search", `${root}/search${query}`],
+        ["Network", `${root}/network${query}`],
+        ["Logs", `${root}/logs${query}`],
       ].map(([label, path]) => (
         <button
           key={label}

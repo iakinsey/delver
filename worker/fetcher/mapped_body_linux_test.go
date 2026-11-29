@@ -328,3 +328,49 @@ func TestMappedLargeResponsesAndLimitRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestContextProtectionAcrossAllBodyPaths(t *testing.T) {
+	for _, mode := range []string{"mapped", "buffered", "gzip", "chunked", "redirect"} {
+		t.Run(mode, func(t *testing.T) {
+			worker, policy, store, controller := mappedFetcherFixture(t)
+			rule := protection.Rule{ID: "synthetic-context", Enabled: true, Mode: "context", Version: 2, WindowTokens: 32, Groups: [][]string{{"juniorfixture"}, {"intimatefixture"}, {"catalogfixture"}}, Exclusions: []string{"prevention", "medical", "report", "not"}}
+			require.NoError(t, policy.Update(policy.Configuration().Revision, nil, []protection.Rule{rule}))
+			body := []byte("<html><title>Fixture</title><p>" + strings.Repeat("neutral ", 9000) + "juniorfixture&#32;<b>intimatefixture</b> catalogfixture</p></html>")
+			if mode == "buffered" {
+				worker.createMappedBody = func(int64) (*mappedBody, error) { return nil, unix.EPERM }
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if mode == "redirect" && r.URL.Path == "/" {
+					http.Redirect(w, r, "/body", 302)
+					return
+				}
+				w.Header().Set("Content-Type", "text/html")
+				if mode == "gzip" {
+					w.Header().Set("Content-Encoding", "gzip")
+					z := gzip.NewWriter(w)
+					_, _ = z.Write(body)
+					_ = z.Close()
+					return
+				}
+				if mode == "chunked" {
+					w.(http.Flusher).Flush()
+					for start := 0; start < len(body); start += 13 {
+						_, _ = w.Write(body[start:min(start+13, len(body))])
+						w.(http.Flusher).Flush()
+					}
+					return
+				}
+				w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+				_, _ = w.Write(body)
+			}))
+			defer server.Close()
+			response, e := mappedFetch(t, worker, context.Background(), server.URL)
+			require.NoError(t, e)
+			require.False(t, response.Success)
+			require.Equal(t, "excluded", response.FailureClass)
+			require.Empty(t, response.StoreKey)
+			require.Zero(t, store.files)
+			require.Zero(t, controller.Snapshot().NetworkActive)
+		})
+	}
+}

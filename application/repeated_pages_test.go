@@ -117,12 +117,19 @@ func TestRepeatedStoredAnalysisOperationAndRevisionConflict(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		uri := fmt.Sprintf("http://mirror-%d.test/", i)
 		links := features.URIs{"http://destination.test/"}
-		c := message.CompositeAnalysis{FetcherResponse: message.FetcherResponse{FetcherRequest: message.FetcherRequest{URI: uri, RequestID: types.UUID(fmt.Sprint(i))}, Success: true, HTTPCode: 200, Timestamp: 1}, Features: map[string]interface{}{features.UrlField: links, features.TextField: strings.Repeat("shared content apple banana peach plum ", 30), features.AdversarialField: features.Adversarial{Structure: &trap.Observation{Signature: signature, Tokens: 80}}}}
+		c := message.CompositeAnalysis{FetcherResponse: message.FetcherResponse{FetcherRequest: message.FetcherRequest{URI: uri, RequestID: types.UUID(fmt.Sprint(i))}, EffectiveURI: uri, Success: true, HTTPCode: 200, Timestamp: 1}, Features: map[string]interface{}{features.UrlField: links, features.TextField: strings.Repeat("shared content apple banana peach plum ", 30), features.AdversarialField: features.Adversarial{Structure: &trap.Observation{Signature: signature, Tokens: 80}}}}
 		body, _ := json.Marshal(c)
 		envelope, _ := json.Marshal(types.Message{ID: fmt.Sprint(i), MessageType: types.CompositeAnalysisType, Message: body})
 		_, e = file.Write(append(envelope, '\n'))
 		require.NoError(t, e)
 	}
+	// A historical response without ownership metadata must not supply an
+	// extra independent-site vote, even when its body matches the others.
+	unknown := message.CompositeAnalysis{FetcherResponse: message.FetcherResponse{FetcherRequest: message.FetcherRequest{URI: "http://unknown-owner.test/"}, Success: true, HTTPCode: 200, Timestamp: 1}, Features: map[string]interface{}{features.UrlField: features.URIs{"http://destination.test/"}, features.TextField: strings.Repeat("shared content apple banana peach plum ", 30), features.AdversarialField: features.Adversarial{Structure: &trap.Observation{Signature: signature, Tokens: 80}}}}
+	body, _ := json.Marshal(unknown)
+	encoded, _ := json.Marshal(types.Message{ID: "unknown-final-location", MessageType: types.CompositeAnalysisType, Message: body})
+	_, e = file.Write(append(encoded, '\n'))
+	require.NoError(t, e)
 	require.NoError(t, file.Close())
 	raw, _ := json.Marshal(map[string]interface{}{"crawl_id": id, "revision": 0, "id": "conflict"})
 	_, e = w.HandleCrawls(ctx, "repeated_analyze", raw)
@@ -141,6 +148,7 @@ func TestRepeatedStoredAnalysisOperationAndRevisionConflict(t *testing.T) {
 		}
 		if job["state"] == "completed" {
 			require.EqualValues(t, 3, job["analysis"].(map[string]interface{})["records"])
+			require.EqualValues(t, 1, job["analysis"].(map[string]interface{})["unavailable"])
 			break
 		}
 		if job["state"] == "failed" {
@@ -210,4 +218,26 @@ func TestRepeatedRejectsMultipleProjectionAuthorities(t *testing.T) {
 		}
 	}
 	require.NoError(t, validateRepeatedPages(app), "custom omission must retain existing multi-frontier pipelines")
+}
+
+func TestRepeatedStoredAnalysisRejectsPreviousProfileCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	w, err := NewWorkspace(ctx, Options{DataDirectory: t.TempDir()})
+	require.NoError(t, err)
+	defer w.Close()
+	d := DefaultCrawlDefinition()
+	d.Seeds = []string{"http://fixture.test/"}
+	created := createWorkspaceCrawl(t, w, d)
+	id := created["id"].(string)
+	w.mu.Lock()
+	r := w.records[id]
+	slot := w.slots[id]
+	r.Operations = map[string]*Operation{}
+	r.Operations["old-analysis"] = &Operation{ID: "old-analysis", Action: "repeated_analyze", State: "failed", Analysis: &RepeatedAnalysisProgress{ProfileVersion: repetition.ProfileVersion - 1, Offset: 100, ReadComplete: true}}
+	w.mu.Unlock()
+	input, _ := json.Marshal(repeatedRequest{Resume: "old-analysis"})
+	op := &Operation{ID: "new-analysis", Action: "repeated_analyze", Input: input}
+	err = w.executeRepeatedAnalysis(ctx, r, slot, op)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "previous profile version")
 }

@@ -1,3 +1,4 @@
+import { uuid4 } from "../../util";
 import React, { useState, useEffect } from "react";
 import { crawlAPI } from "./crawlApi";
 export function RepeatedFamilies({
@@ -79,7 +80,7 @@ export function RepeatedFamilies({
     try {
       await crawlAPI(action, {
         ...data,
-        id: crypto.randomUUID(),
+        id: uuid4(),
         revision,
         ...extra,
       });
@@ -212,7 +213,7 @@ export function RepeatedFamilies({
                   type="button"
                   onClick={() => setMemberCursors((v) => v.slice(0, -1))}
                 >
-                  Previous members
+                  Previous family members
                 </button>
               )}
               {members?.after && (
@@ -220,7 +221,7 @@ export function RepeatedFamilies({
                   type="button"
                   onClick={() => setMemberCursors((v) => [...v, members.after])}
                 >
-                  Next members
+                  Next family members
                 </button>
               )}
             </section>

@@ -9,18 +9,20 @@ import (
 	"errors"
 	"fmt"
 	"github.com/iakinsey/delver/frontier"
+	"github.com/iakinsey/delver/history"
 	"github.com/iakinsey/delver/protection"
+	"github.com/iakinsey/delver/repetition"
 	"github.com/iakinsey/delver/report"
 	"github.com/iakinsey/delver/types"
 	"github.com/iakinsey/delver/types/features"
 	"github.com/iakinsey/delver/types/message"
 	"io"
-	"os"
 	"syscall"
 	"time"
 )
 
 type RepeatedAnalysisProgress struct {
+	ProfileVersion   int    `json:"profile_version"`
 	ReadComplete     bool   `json:"read_complete"`
 	RoutingTarget    int64  `json:"routing_target"`
 	ProjectionTarget int64  `json:"projection_target"`
@@ -36,10 +38,12 @@ type RepeatedAnalysisProgress struct {
 	Complete         bool   `json:"complete"`
 }
 
-func resultPath(run CrawlRun, root string) (string, error) {
+func resultPaths(run CrawlRun, root string) ([]string, error) {
+	paths := []string{}
+	seen := map[string]bool{}
 	a, err := prepareRunPipeline(root, run)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	for _, worker := range a.Workers {
 		if worker.Type == "jsonl_sink" {
@@ -47,13 +51,27 @@ func resultPath(run CrawlRun, root string) (string, error) {
 				Path string `json:"path"`
 			}
 			if err = json.Unmarshal(worker.Parameters, &p); err != nil {
-				return "", err
+				return nil, err
 			}
-			return p.Path, nil
+			if !seen[p.Path] {
+				paths = append(paths, p.Path)
+				seen[p.Path] = true
+			}
 		}
 	}
-	return "", fmt.Errorf("stored successful analyses unavailable: no supported result sink")
+	return paths, nil
 }
+func resultPath(run CrawlRun, root string) (string, error) {
+	paths, e := resultPaths(run, root)
+	if e != nil {
+		return "", e
+	}
+	if len(paths) == 0 {
+		return "", fmt.Errorf("stored successful analyses unavailable: no supported result sink")
+	}
+	return paths[0], nil
+}
+
 func boundedAnalysisLine(ctx context.Context, r *bufio.Reader) ([]byte, int64, error) {
 	const maximum = 8 << 20
 	var line []byte
@@ -93,7 +111,7 @@ func (w *Workspace) executeRepeatedAnalysis(parent context.Context, r *CrawlReco
 	if w.repeatedJobs == nil {
 		w.repeatedJobs = map[string]context.CancelFunc{}
 	}
-	progress := RepeatedAnalysisProgress{Epoch: time.Now().UnixNano(), RunID: req.RunID}
+	progress := RepeatedAnalysisProgress{ProfileVersion: repetition.ProfileVersion, Epoch: time.Now().UnixNano(), RunID: req.RunID}
 	if req.Resume != "" {
 		previous := r.Operations[req.Resume]
 		if previous == nil {
@@ -107,6 +125,10 @@ func (w *Workspace) executeRepeatedAnalysis(parent context.Context, r *CrawlReco
 		if previous == nil || previous.Analysis == nil {
 			w.mu.Unlock()
 			return fmt.Errorf("analysis checkpoint unavailable")
+		}
+		if previous.Analysis.ProfileVersion != repetition.ProfileVersion {
+			w.mu.Unlock()
+			return fmt.Errorf("analysis checkpoint uses a previous profile version; start a new stored analysis")
 		}
 		progress = *previous.Analysis
 	}
@@ -125,6 +147,8 @@ func (w *Workspace) executeRepeatedAnalysis(parent context.Context, r *CrawlReco
 	}
 	w.mu.Unlock()
 	defer func() { w.mu.Lock(); delete(w.repeatedJobs, r.ID); w.mu.Unlock() }()
+	// A run's sink path is immutable during its serialized analysis operation.
+	var sourcePath string
 	for !progress.Complete {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -137,11 +161,13 @@ func (w *Workspace) executeRepeatedAnalysis(parent context.Context, r *CrawlReco
 			}
 			var err error
 			if !progress.ReadComplete {
-				path, err := resultPath(run, w.runRoot(r.ID, run.ID))
-				if err != nil {
-					return err
+				if sourcePath == "" {
+					sourcePath, err = resultPath(run, w.runRoot(r.ID, run.ID))
+					if err != nil {
+						return err
+					}
 				}
-				file, err := os.Open(path)
+				file, err := history.Open(sourcePath)
 				if err != nil {
 					return fmt.Errorf("stored analyses unavailable: %w", err)
 				}
@@ -166,6 +192,7 @@ func (w *Workspace) executeRepeatedAnalysis(parent context.Context, r *CrawlReco
 					return err
 				}
 				reader := bufio.NewReaderSize(io.LimitReader(file, progress.Limit-progress.Offset), 64<<10)
+				batch := make([]frontier.RepeatedAnalysis, 0, 64)
 				for n := 0; n < 64; n++ {
 					if err := ctx.Err(); err != nil {
 						return err
@@ -209,6 +236,13 @@ func (w *Workspace) executeRepeatedAnalysis(parent context.Context, r *CrawlReco
 						progress.Offset += size
 						continue
 					}
+					// Old saved records without a final location cannot establish
+					// which host supplied the content. Do not guess ownership.
+					if _, normalizeErr := frontier.Normalize(c.EffectiveURI, ""); c.EffectiveURI == "" || normalizeErr != nil {
+						progress.Unavailable++
+						progress.Offset += size
+						continue
+					}
 					if err = w.protection.CheckPayload(envelope.Message); errors.Is(err, protection.ErrBlocked) {
 						progress.Protected++
 						progress.Offset += size
@@ -219,21 +253,39 @@ func (w *Workspace) executeRepeatedAnalysis(parent context.Context, r *CrawlReco
 					var links features.URIs
 					c.LoadPermissive(features.UrlField, &links)
 					id := envelope.ID
+					if c.AnalysisEvidence != nil && c.AnalysisEvidence.DeliveryID != "" {
+						id = c.AnalysisEvidence.DeliveryID
+					}
 					if id == "" {
 						id = fmt.Sprintf("%x", sha256.Sum256(line))
 					}
-					if err = store.AnalyzeRepeated(ctx, id, c, links, progress.Epoch); errors.Is(err, protection.ErrBlocked) {
-						progress.Protected++
-					} else if err != nil {
-						return err
-					} else {
-						progress.Records++
+					prepared, prepareErr := store.PrepareRepeatedAnalysis(ctx, id, c, links)
+					if prepareErr != nil {
+						return prepareErr
 					}
+					batch = append(batch, prepared)
 					progress.Offset += size
 					if readErr == io.EOF {
 						progress.ReadComplete = true
 						break
 					}
+				}
+				if err = store.AnalyzeRepeatedBatch(ctx, batch, progress.Epoch); errors.Is(err, protection.ErrBlocked) {
+					// A policy change between preparation and commit must not drop
+					// unrelated records. Recheck each item behind the same fence.
+					for _, item := range batch {
+						if err = store.AnalyzeRepeatedBatch(ctx, []frontier.RepeatedAnalysis{item}, progress.Epoch); errors.Is(err, protection.ErrBlocked) {
+							progress.Protected++
+						} else if err != nil {
+							return err
+						} else {
+							progress.Records++
+						}
+					}
+				} else if err != nil {
+					return err
+				} else {
+					progress.Records += int64(len(batch))
 				}
 			}
 

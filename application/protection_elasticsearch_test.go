@@ -106,3 +106,63 @@ func TestLiveProtectionElasticsearchOutageAndRetry(t *testing.T) {
 		require.Equal(t, status, res.StatusCode)
 	}
 }
+
+func TestLiveReassessmentCoversFailedIndexedURLAndTitle(t *testing.T) {
+	address := strings.TrimSuffix(os.Getenv("DELVER_ES_URL"), "/")
+	if address == "" {
+		t.Skip("set DELVER_ES_URL to an isolated Elasticsearch instance")
+	}
+	w, cid, rid := maintenanceFixture(t)
+	app, e := CompileCrawl(w.runRoot(cid, rid), rid, w.records[cid].Definition)
+	require.NoError(t, e)
+	workers := []config.Worker{}
+	for _, worker := range app.Workers {
+		if worker.Type != "jsonl_sink" {
+			workers = append(workers, worker)
+		}
+	}
+	params, _ := json.Marshal(map[string]interface{}{"enabled": []string{"composite"}, "search_addresses": []string{address}})
+	app.Workers = append(workers, config.Worker{Name: "index", Type: "transformer", Inbox: "results", Parameters: params})
+	w.mu.Lock()
+	w.records[cid].Runs[0].Expert = &app
+	w.records[cid].Runs[0].LogsScoped = true
+	require.NoError(t, w.saveLocked())
+	w.mu.Unlock()
+	rule := protection.Rule{ID: "indexed-metadata-fixture", Enabled: true, Phrases: []string{"synthetic block indicator"}}
+	require.NoError(t, w.protection.Update(w.protection.Configuration().Revision, nil, []protection.Rule{rule}))
+	defer gateway.DeleteCrawlLogs(context.Background(), []string{address}, cid)
+	uris := []string{"http://failed-index-url.test/synthetic%20block%20indicator", "http://failed-index-title.test/", "http://ordinary-index-failure.test/"}
+	ids := []string{cid + "-failed-url", cid + "-failed-title", cid + "-ordinary"}
+	for n, uri := range uris {
+		features := map[string]interface{}{}
+		if n == 1 {
+			features["title"] = "synthetic block indicator"
+		}
+		raw, e := json.Marshal(map[string]interface{}{"delver_crawl_id": cid, "delver_run_id": rid, "uri": uri, "request_id": ids[n], "success": false, "http_code": 503, "features": features})
+		require.NoError(t, e)
+		req, e := http.NewRequest(http.MethodPut, address+"/composite/_doc/"+ids[n]+"?refresh=true", strings.NewReader(string(raw)))
+		require.NoError(t, e)
+		req.Header.Set("Content-Type", "application/json")
+		response, e := http.DefaultClient.Do(req)
+		require.NoError(t, e)
+		io.Copy(io.Discard, response.Body)
+		response.Body.Close()
+		require.Less(t, response.StatusCode, 300)
+	}
+	workspaceCall(t, w, "protection_reassess", map[string]interface{}{"crawl_id": cid, "run_id": rid, "revision": 1, "id": "indexed-failed-metadata"})
+	op := waitMaintenance(t, w, cid, "indexed-failed-metadata")
+	progress := op["maintenance"].(map[string]interface{})
+	require.EqualValues(t, 2, progress["blocked"])
+	require.EqualValues(t, 3, progress["unavailable"])
+	for n, id := range ids {
+		response, e := http.Get(address + "/composite/_doc/" + id)
+		require.NoError(t, e)
+		io.Copy(io.Discard, response.Body)
+		response.Body.Close()
+		expected := 404
+		if n == 2 {
+			expected = 200
+		}
+		require.Equal(t, expected, response.StatusCode)
+	}
+}

@@ -12,6 +12,19 @@ import (
 	"strings"
 )
 
+func clearProtectedRequestReferences(request *message.FetcherRequest, match func(string) bool) bool {
+	changed := false
+	if request.ScopeRoot != "" && match(request.ScopeRoot) {
+		request.ScopeRoot = ""
+		changed = true
+	}
+	if request.Origin != "" && match(request.Origin) {
+		request.Origin = ""
+		changed = true
+	}
+	return changed
+}
+
 // PurgeMatching uses seek continuations rather than retaining the frontier.
 func (s *Store) PurgeMatching(ctx context.Context, match func(string) bool) error {
 	if err := s.purgeRepeated(ctx, match); err != nil {
@@ -46,17 +59,7 @@ func (s *Store) PurgeMatching(ctx context.Context, match func(string) bool) erro
 							return e
 						}
 						if !match(c.Request.URI) {
-							changed := false
-							if c.Request.ScopeRoot != "" && match(c.Request.ScopeRoot) {
-								c.Request.ScopeRoot = ""
-								changed = true
-							}
-							if c.Request.Origin != "" && match(c.Request.Origin) {
-								c.Request.Origin = ""
-								changed = true
-							}
-
-							if changed {
+							if clearProtectedRequestReferences(&c.Request, match) {
 								if c.State == "pending" || c.State == "reserved" {
 									if e := schedule(tx, c, true); e != nil {
 										return e
@@ -119,8 +122,7 @@ func (s *Store) PurgeMatching(ctx context.Context, match func(string) bool) erro
 							if _, e := s.ackDiscovery(tx, discoveryEntry{key: key, request: r, purgeReceipt: true}); e != nil {
 								return e
 							}
-						} else if r.Origin != "" && match(r.Origin) {
-							r.Origin = ""
+						} else if clearProtectedRequestReferences(&r, match) {
 							if e := write(tx, key, r); e != nil {
 								return e
 							}
@@ -182,8 +184,7 @@ func (s *Store) PurgeMatching(ctx context.Context, match func(string) bool) erro
 										return e
 									}
 								}
-							} else if request.Origin != "" && match(request.Origin) {
-								request.Origin = ""
+							} else if clearProtectedRequestReferences(&request, match) {
 								if e := write(tx, key, request); e != nil {
 									return e
 								}
@@ -200,6 +201,11 @@ func (s *Store) PurgeMatching(ctx context.Context, match func(string) bool) erro
 						if e := it.Item().Value(func(b []byte) error { raw = append([]byte{}, b...); return nil }); e != nil {
 							return e
 						}
+						decoded, decodeErr := decodeStored(key, raw)
+						if decodeErr != nil {
+							return decodeErr
+						}
+						raw = decoded
 						clean, changed, e := protection.SanitizeJSON(raw, match)
 						if e != nil {
 							return e
@@ -243,7 +249,9 @@ func (s *Store) PurgeMatching(ctx context.Context, match func(string) bool) erro
 								if e := tx.Delete([]byte(key)); e != nil {
 									return e
 								}
-							} else if e := tx.Set([]byte(key), clean); e != nil {
+							} else if encoded, e := encodeStored(key, clean); e != nil {
+								return e
+							} else if e := tx.Set([]byte(key), encoded); e != nil {
 								return e
 							}
 						}
@@ -262,6 +270,7 @@ func (s *Store) PurgeMatching(ctx context.Context, match func(string) bool) erro
 				return e
 			}
 			cursor = last
+			protection.CleanupScanned(ctx, int64(count))
 			if count < 128 {
 				break
 			}
@@ -288,38 +297,73 @@ func (s *Store) PurgeMatching(ctx context.Context, match func(string) bool) erro
 }
 
 func (s *Store) VerifyNoMatches(ctx context.Context, match func(string) bool) error {
-	return s.view(func(tx *badger.Txn) error {
-		it := tx.NewIterator(badger.DefaultIteratorOptions)
-		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
-			if e := ctx.Err(); e != nil {
-				return e
+	cursor := ""
+	for {
+		n := 0
+		err := s.view(func(tx *badger.Txn) error {
+			opts := badger.DefaultIteratorOptions
+			opts.PrefetchValues = false
+			it := tx.NewIterator(opts)
+			defer it.Close()
+			start := cursor
+			if cursor != "" {
+				start += "\x00"
 			}
-			key := string(it.Item().Key())
-			if at := strings.Index(key, "http"); at >= 0 && match(key[at:]) {
-				return fmt.Errorf("matching frontier key remains")
-			}
-			for _, part := range strings.Split(key, "/") {
-				if (strings.Contains(part, ".") || net.ParseIP(part) != nil) && match(site.HTTPURL(part)) {
-					return fmt.Errorf("matching frontier site key remains")
-				}
-			}
-			if e := it.Item().Value(func(raw []byte) error {
-				if !json.Valid(raw) {
-					return nil
-				}
-				_, changed, e := protection.SanitizeJSON(raw, match)
-				if e != nil {
+			for it.Seek([]byte(start)); it.Valid() && n < 128; it.Next() {
+				if e := ctx.Err(); e != nil {
 					return e
 				}
-				if changed {
-					return fmt.Errorf("matching frontier value remains")
+				key := string(it.Item().Key())
+				cursor = key
+				n++
+				sitePrefix := key
+				if separator := strings.Index(key, "://"); separator >= 0 {
+					start := strings.LastIndexByte(key[:separator], '/') + 1
+					scheme := key[start:separator]
+					if strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https") {
+						if match(key[start:]) {
+							return fmt.Errorf("matching frontier key remains")
+						}
+						// A URL's path, query and fragment are not host-index fields.
+						// Inspect its destination through match, and only preceding
+						// index components as standalone canonical sites.
+						sitePrefix = key[:start]
+					}
 				}
-				return nil
-			}); e != nil {
-				return e
+				for _, part := range strings.Split(sitePrefix, "/") {
+					if (strings.Contains(part, ".") || net.ParseIP(part) != nil) && match(site.HTTPURL(part)) {
+						return fmt.Errorf("matching frontier site key remains")
+					}
+				}
+				if e := it.Item().Value(func(raw []byte) error {
+					decoded, e := decodeStored(key, raw)
+					if e != nil {
+						return e
+					}
+					raw = decoded
+					if !json.Valid(raw) {
+						return nil
+					}
+					_, changed, e := protection.SanitizeJSON(raw, match)
+					if e != nil {
+						return e
+					}
+					if changed {
+						return fmt.Errorf("matching frontier value remains")
+					}
+					return nil
+				}); e != nil {
+					return e
+				}
 			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-		return nil
-	})
+		protection.CleanupScanned(ctx, int64(n))
+		if n < 128 {
+			return nil
+		}
+	}
 }

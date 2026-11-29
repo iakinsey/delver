@@ -51,11 +51,13 @@ func (c *Controller) restore() {
 		}
 	}
 	for key, value := range state.Counters {
+		allowed := incrementedCounter(key)
 		switch key {
-		case "storage_conflicts", "storage_failures", "storage_operations", "policy_skips", "feed_policy_skips", "selection_inspected", "selection_cooling", "selection_eligible", "selection_published", "selection_sweeps":
-			if value >= 0 {
-				c.counters[key] = value
-			}
+		case "policy_skips", "selection_inspected", "selection_cooling", "selection_eligible", "selection_published", "selection_sweeps":
+			allowed = true
+		}
+		if allowed && value >= 0 {
+			c.counters[key] = value
 		}
 	}
 

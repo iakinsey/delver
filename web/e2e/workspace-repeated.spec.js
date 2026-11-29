@@ -94,7 +94,7 @@ for (const mobile of [false, true])
     expect(family).toBeTruthy();
     await page
       .getByRole("navigation", { name: "Crawl views" })
-      .getByRole("button", { name: "Reports", exact: true })
+      .getByRole("button", { name: "Network", exact: true })
       .click();
     await page.getByText("Repeated-page families", { exact: true }).click();
     await page
@@ -115,7 +115,7 @@ for (const mobile of [false, true])
     ).toHaveCount(0);
     await page
       .getByRole("navigation", { name: "Crawl views" })
-      .getByRole("button", { name: "Graph", exact: true })
+      .getByRole("button", { name: "Network", exact: true })
       .click();
     await page.getByText("Generation parameters", { exact: true }).click();
     const fold = page.getByLabel("Fold repeated-page families", {
@@ -325,27 +325,33 @@ for (const mobile of [false, true])
     expect(family.sites).toBe(125);
     await page
       .getByRole("navigation", { name: "Crawl views" })
-      .getByRole("button", { name: "Reports", exact: true })
+      .getByRole("button", { name: "Network", exact: true })
       .click();
     await page.getByText("Repeated-page families", { exact: true }).click();
     await page
       .getByRole("button", { name: family.id.slice(0, 12), exact: true })
       .click();
     await page
-      .getByRole("button", { name: "Next members", exact: true })
+      .getByRole("button", { name: "Next family members", exact: true })
       .click();
     await expect(
-      page.getByRole("button", { name: "Previous members", exact: true }),
+      page.getByRole("button", {
+        name: "Previous family members",
+        exact: true,
+      }),
     ).toBeVisible();
     await page
-      .getByRole("button", { name: "Previous members", exact: true })
+      .getByRole("button", { name: "Previous family members", exact: true })
       .click();
     await expect(
-      page.getByRole("button", { name: "Previous members", exact: true }),
+      page.getByRole("button", {
+        name: "Previous family members",
+        exact: true,
+      }),
     ).toHaveCount(0);
     await page
       .getByRole("navigation", { name: "Crawl views" })
-      .getByRole("button", { name: "Graph", exact: true })
+      .getByRole("button", { name: "Network", exact: true })
       .click();
     await page.getByText("Generation parameters", { exact: true }).click();
     await page
@@ -368,13 +374,13 @@ for (const mobile of [false, true])
       page.getByRole("heading", { name: "Family members (125)", exact: true }),
     ).toBeVisible();
     await page
-      .getByRole("button", { name: "Next members", exact: true })
+      .getByRole("button", { name: "Next snapshot members", exact: true })
       .click();
     await expect(
       page.getByText("repeated-many-124.invalid", { exact: true }),
     ).toBeVisible();
     await page
-      .getByRole("button", { name: "Previous members", exact: true })
+      .getByRole("button", { name: "Previous snapshot members", exact: true })
       .click();
     await page.getByLabel("Find member", { exact: true }).fill("124");
     await expect(
@@ -423,7 +429,7 @@ for (const mobile of [false, true])
     });
     await page
       .getByRole("navigation", { name: "Crawl views" })
-      .getByRole("button", { name: "Reports", exact: true })
+      .getByRole("button", { name: "Network", exact: true })
       .click();
     await page.getByText("Repeated-page families", { exact: true }).click();
     await page

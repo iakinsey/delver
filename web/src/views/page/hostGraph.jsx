@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useLayoutEffect, useRef } from "react";
 import Graph from "graphology";
 import Sigma from "sigma";
 import { EdgeArrowProgram } from "sigma/rendering";
@@ -8,7 +8,7 @@ export function HostGraph({ view, onPick, onError }) {
   const container = useRef(null),
     rings = useRef(null),
     renderer = useRef(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!view || !container.current) return;
     let sigma, layout, timer, observer;
     try {
@@ -41,7 +41,9 @@ export function HostGraph({ view, onPick, onError }) {
         labelRenderedSizeThreshold: 9,
         labelColor: { color: "#8e9fb5" },
         hideEdgesOnMove: true,
-        allowInvalidContainer: false,
+        // Containers can briefly collapse during navigation or fullscreen.
+        // Sigma resizes back to the actual dimensions when they are visible.
+        allowInvalidContainer: true,
       });
       renderer.current = sigma;
       sigma.on("clickNode", ({ node }) =>

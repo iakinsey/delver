@@ -35,8 +35,8 @@ func finishWorkspaceOperation(t *testing.T, w *Workspace, id, action string, pay
 }
 
 func TestWorkspaceConfigurationRetainsRunState(t *testing.T) {
-	RegisterResource("reconfigure_metadata", func(json.RawMessage) (interface{}, error) { return struct{}{}, nil }, ProtectionMetadataOnly)
-	defer RegisterResource("reconfigure_metadata", nil)
+	RegisterResource("reconfigure_metadata", func(json.RawMessage) (interface{}, error) { return struct{}{}, nil }, ProtectionMetadataOnly, ContentMetadataOnly)
+	defer RegisterResource("reconfigure_metadata", nil, ContentMetadataOnly)
 	for _, tc := range []struct {
 		state, action  string
 		expert, reopen bool
@@ -297,8 +297,8 @@ func TestWorkspaceRejectsStorageReplacementBeforeStopping(t *testing.T) {
 func TestWorkspaceConfigurationStartupFailureCanBeRepairedInSameRun(t *testing.T) {
 	RegisterResource("reconfigure_failure", func(json.RawMessage) (interface{}, error) {
 		return nil, fmt.Errorf("injected configuration startup failure")
-	}, ProtectionMetadataOnly)
-	defer RegisterResource("reconfigure_failure", nil)
+	}, ProtectionMetadataOnly, ContentMetadataOnly)
+	defer RegisterResource("reconfigure_failure", nil, ContentMetadataOnly)
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, "<title>retained</title>")

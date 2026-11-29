@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/iakinsey/delver/history"
 	"github.com/iakinsey/delver/site"
 	"io"
 	"net"
@@ -84,6 +85,27 @@ func RewriteJSONL(ctx context.Context, path string, match func(string) bool) err
 	if e := cleanupRewriteTemps(ctx, path); e != nil {
 		return e
 	}
+	if e := history.DiscardConversion(path); e != nil {
+		return e
+	}
+	if e := history.Recover(path); e != nil {
+		return e
+	}
+	if history.Segmented(path) {
+		return history.Rewrite(ctx, path, func(line []byte) ([]byte, bool, error) {
+			clean, changed, e := SanitizeJSON(line, match)
+			if e != nil {
+				return nil, false, e
+			}
+			if !changed {
+				return line, false, nil
+			}
+			if clean == nil {
+				return nil, true, nil
+			}
+			return append(bytes.TrimSpace(clean), '\n'), true, nil
+		})
+	}
 	in, e := os.Open(path)
 	if os.IsNotExist(e) {
 		return nil
@@ -114,7 +136,7 @@ func RewriteJSONL(ctx context.Context, path string, match func(string) bool) err
 		if e = ctx.Err(); e != nil {
 			return e
 		}
-		line, readErr := r.ReadBytes('\n')
+		line, readErr := history.ReadLine(r)
 		if len(bytes.TrimSpace(line)) > 0 {
 			next, diff, e := SanitizeJSON(line, match)
 			if e != nil {
@@ -211,8 +233,11 @@ func VerifyJSONL(ctx context.Context, path string, match func(string) bool) erro
 	if e := verifyRewriteTemps(ctx, path); e != nil {
 		return e
 	}
-	in, e := os.Open(path)
+	in, e := history.Open(path)
 	if os.IsNotExist(e) {
+		if history.Segmented(path) {
+			return fmt.Errorf("compressed history active file missing; verification incomplete")
+		}
 		return nil
 	}
 	if e != nil {
@@ -227,11 +252,12 @@ func VerifyJSONL(ctx context.Context, path string, match func(string) bool) erro
 		return fmt.Errorf("results destination is not a regular file")
 	}
 	r := bufio.NewReaderSize(in, 64<<10)
+	var scanned int64
 	for {
 		if e = ctx.Err(); e != nil {
 			return e
 		}
-		raw, readErr := r.ReadBytes('\n')
+		raw, readErr := history.ReadLine(r)
 		if len(bytes.TrimSpace(raw)) > 0 {
 			_, changed, e := SanitizeJSON(raw, match)
 			if e != nil {
@@ -241,7 +267,14 @@ func VerifyJSONL(ctx context.Context, path string, match func(string) bool) erro
 				return fmt.Errorf("matching data remains in %s", filepath.Base(path))
 			}
 		}
+		if len(raw) > 0 {
+			scanned++
+			if scanned%128 == 0 {
+				CleanupScanned(ctx, 128)
+			}
+		}
 		if readErr == io.EOF {
+			CleanupScanned(ctx, scanned%128)
 			return nil
 		}
 		if readErr != nil {

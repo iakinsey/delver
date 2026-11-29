@@ -587,14 +587,22 @@ type queuePoint struct {
 }
 
 func (c *Controller) Counter(key string, n int64) {
-	switch key {
-	case "storage_conflicts", "storage_failures", "storage_operations", "feed_policy_skips", "body_mapped", "body_buffered", "object_splice_bytes", "object_buffered_bytes":
-	default:
+	if !incrementedCounter(key) {
 		return
 	}
 	c.mu.Lock()
 	c.counters[key] += n
 	c.mu.Unlock()
+}
+
+// Counters accepted from workers use the same bounded names during restore.
+func incrementedCounter(key string) bool {
+	switch key {
+	case "storage_conflicts", "storage_failures", "storage_operations", "feed_policy_skips", "body_mapped", "body_buffered", "object_splice_bytes", "object_buffered_bytes":
+		return true
+	default:
+		return false
+	}
 }
 
 func copyPressure(p Pressure) Pressure {

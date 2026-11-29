@@ -165,11 +165,12 @@ func TestWorkspaceSoak(t *testing.T) {
 			return nil, fmt.Errorf("invalid soak pressure mode")
 		}
 		return soakPressureResource{flag: flag, purgeFailure: purgeFailure}, nil
-	}, ProtectionSupport{Configuration: func(raw json.RawMessage, _ func(string) bool) (json.RawMessage, error) { return raw, nil }})
-	defer RegisterResource("soak_pressure_fixture", nil)
+	}, ProtectionSupport{ConcurrentCleanup: true, Configuration: func(raw json.RawMessage, _ func(string) bool) (json.RawMessage, error) { return raw, nil }}, ContentMetadataOnly)
+	defer RegisterResource("soak_pressure_fixture", nil, ContentMetadataOnly)
 	ids := []string{}
 	runIDs := map[string]string{}
 	previous := map[string]int64{}
+	previousCounters := map[string]map[string]int64{}
 	for _, mode := range []string{"fixed", "adaptive"} {
 		d := DefaultCrawlDefinition()
 		d.Name = "soak " + mode
@@ -254,11 +255,14 @@ func TestWorkspaceSoak(t *testing.T) {
 			raw, e := os.ReadFile(filepath.Join(workspace.runRoot(id, runIDs[id]), "state.json.fetch.json"))
 			require.NoError(t, e)
 			var saved struct {
-				Totals flow.Totals `json:"totals"`
+				Totals   flow.Totals      `json:"totals"`
+				Counters map[string]int64 `json:"counters"`
 			}
 			require.NoError(t, json.Unmarshal(raw, &saved))
 			require.Equal(t, controller.Snapshot().Totals, saved.Totals, "shutdown lost completed-attempt metrics")
+			require.Equal(t, controller.Snapshot().Counters, saved.Counters, "shutdown lost cumulative worker counters")
 			previous[id] = saved.Totals.Attempts
+			previousCounters[id] = saved.Counters
 		}
 	}
 	started := time.Now()
@@ -374,6 +378,12 @@ func TestWorkspaceSoak(t *testing.T) {
 			attempts := int64(totals["attempts"].(float64))
 			require.GreaterOrEqual(t, attempts, previous[id], "metrics lost across restart")
 			previous[id] = attempts
+			counters := fetch["counters"].(map[string]interface{})
+			for key, saved := range previousCounters[id] {
+				current, exists := counters[key]
+				require.True(t, exists, "counter disappeared across restart: %s", key)
+				require.GreaterOrEqual(t, int64(current.(float64)), saved, "counter lost across restart: %s", key)
+			}
 			require.LessOrEqual(t, fetch["process_active"].(float64), float64(10))
 			require.GreaterOrEqual(t, fetch["effective"].(float64), float64(2))
 			require.LessOrEqual(t, fetch["effective"].(float64), float64(8))

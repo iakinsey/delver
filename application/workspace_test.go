@@ -364,8 +364,8 @@ func TestWorkspaceActiveClockExcludesPausedTime(t *testing.T) {
 	}
 }
 func TestWorkspaceExpertTextPreservesLargeNumericParameters(t *testing.T) {
-	RegisterResource("numeric_fixture", func(json.RawMessage) (interface{}, error) { return struct{}{}, nil }, ProtectionMetadataOnly)
-	defer RegisterResource("numeric_fixture", nil)
+	RegisterResource("numeric_fixture", func(json.RawMessage) (interface{}, error) { return struct{}{}, nil }, ProtectionMetadataOnly, ContentMetadataOnly)
+	defer RegisterResource("numeric_fixture", nil, ContentMetadataOnly)
 	w, err := NewWorkspace(context.Background(), Options{DataDirectory: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)

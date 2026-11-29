@@ -43,18 +43,22 @@ func TestProtectionCapabilitiesRejectUndeclaredAndIncompleteParticipants(t *test
 	require.NoError(t, e)
 	a.Config.HTTPClient.Protection = workspace.protection
 	factory := func(json.RawMessage) (interface{}, error) { return struct{}{}, nil }
-	RegisterResource("protection_capability_fixture", factory)
-	defer RegisterResource("protection_capability_fixture", nil)
+	RegisterResource("protection_capability_fixture", factory, ContentMetadataOnly)
+	defer RegisterResource("protection_capability_fixture", nil, ContentMetadataOnly)
 	a.Resources = []config.Resource{{Name: "fixture", Type: "protection_capability_fixture", Parameters: json.RawMessage(`{}`)}}
 	e = Validate(a)
 	require.Error(t, e)
 	require.Contains(t, e.Error(), "does not declare")
-	RegisterResource("protection_capability_fixture", factory, ProtectionSupport{Configuration: func(raw json.RawMessage, _ func(string) bool) (json.RawMessage, error) { return raw, nil }})
+	RegisterResource("protection_capability_fixture", factory, ProtectionSupport{Configuration: func(raw json.RawMessage, _ func(string) bool) (json.RawMessage, error) { return raw, nil }}, ContentMetadataOnly)
+	e = Validate(a)
+	require.Error(t, e)
+	require.Contains(t, e.Error(), "concurrent protection cleanup")
+	RegisterResource("protection_capability_fixture", factory, ProtectionSupport{ConcurrentCleanup: true, Configuration: func(raw json.RawMessage, _ func(string) bool) (json.RawMessage, error) { return raw, nil }}, ContentMetadataOnly)
 	require.NoError(t, Validate(a))
 	e = checkProtectionParticipant(struct{}{}, workspace.protection, "resource", "protection_capability_fixture")
 	require.Error(t, e)
 	require.Contains(t, e.Error(), "runtime enforcement")
-	RegisterResource("protection_capability_fixture", factory, ProtectionMetadataOnly)
+	RegisterResource("protection_capability_fixture", factory, ProtectionMetadataOnly, ContentMetadataOnly)
 	require.NoError(t, Validate(a))
 	require.NoError(t, checkProtectionParticipant(struct{}{}, workspace.protection, "resource", "protection_capability_fixture"))
 }
@@ -74,7 +78,7 @@ func TestCustomResourceCleanupAndCloseFailureRemainRetryable(t *testing.T) {
 			return nil, e
 		}
 		return &protectedFixtureResource{path: p.Path, failClose: &fail}, nil
-	}, ProtectionSupport{Configuration: func(raw json.RawMessage, match func(string) bool) (json.RawMessage, error) {
+	}, ProtectionSupport{ConcurrentCleanup: true, Configuration: func(raw json.RawMessage, match func(string) bool) (json.RawMessage, error) {
 		var fields map[string]json.RawMessage
 		if e := json.Unmarshal(raw, &fields); e != nil {
 			return nil, e
@@ -85,8 +89,8 @@ func TestCustomResourceCleanupAndCloseFailureRemainRetryable(t *testing.T) {
 			delete(fields, "source")
 		}
 		return json.Marshal(fields)
-	}})
-	defer RegisterResource("protection_data_fixture", nil)
+	}}, ContentMetadataOnly)
+	defer RegisterResource("protection_data_fixture", nil, ContentMetadataOnly)
 	d := DefaultCrawlDefinition()
 	d.Seeds = []string{"http://bad.test/", "http://good.test/"}
 	record := createWorkspaceCrawl(t, workspace, d)
@@ -172,8 +176,8 @@ func TestWorkspaceShutdownResumesInterruptedPurgeWithoutExpandingTargets(t *test
 	path := ""
 	RegisterResource("protection_interrupt_fixture", func(json.RawMessage) (interface{}, error) {
 		return &interruptibleProtectionResource{protectedFixtureResource: protectedFixtureResource{path: path, failClose: &failClose}, block: &block, entered: entered}, nil
-	}, ProtectionSupport{Configuration: func(raw json.RawMessage, _ func(string) bool) (json.RawMessage, error) { return raw, nil }})
-	defer RegisterResource("protection_interrupt_fixture", nil)
+	}, ProtectionSupport{ConcurrentCleanup: true, Configuration: func(raw json.RawMessage, _ func(string) bool) (json.RawMessage, error) { return raw, nil }}, ContentMetadataOnly)
+	defer RegisterResource("protection_interrupt_fixture", nil, ContentMetadataOnly)
 	d := DefaultCrawlDefinition()
 	d.Seeds = []string{"http://bad.test/", "http://ref.test/", "http://good.test/"}
 	record := createWorkspaceCrawl(t, workspace, d)

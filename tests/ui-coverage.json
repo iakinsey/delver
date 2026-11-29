@@ -958,6 +958,78 @@
     {
       "file": "workspace.spec.js",
       "title": "monitoring crawls remain independent and the editor works on mobile"
+    },
+    {
+      "file": "workspace-records.spec.js",
+      "title": "saved records search and pagination desktop"
+    },
+    {
+      "file": "workspace-records.spec.js",
+      "title": "saved records search and pagination mobile"
+    },
+    {
+      "file": "workspace-records.spec.js",
+      "title": "host report and renamed navigation desktop"
+    },
+    {
+      "file": "workspace-records.spec.js",
+      "title": "host report and renamed navigation mobile"
+    },
+    {
+      "file": "workspace-records.spec.js",
+      "title": "network unified panel statistics and families desktop"
+    },
+    {
+      "file": "workspace-records.spec.js",
+      "title": "network unified panel statistics and families mobile"
+    },
+    {
+      "file": "workspace-maintenance.spec.js",
+      "title": "contextual rules, reassessment and recovery copies desktop"
+    },
+    {
+      "file": "workspace-maintenance.spec.js",
+      "title": "storage settings, conversion, audit and reclamation desktop"
+    },
+    {
+      "file": "workspace-maintenance.spec.js",
+      "title": "contextual rules, reassessment and recovery copies mobile"
+    },
+    {
+      "file": "workspace-maintenance.spec.js",
+      "title": "storage settings, conversion, audit and reclamation mobile"
+    },
+    {
+      "file": "workspace-content-retention.spec.js",
+      "title": "text and n-gram retention create edit expert desktop"
+    },
+    {
+      "file": "workspace-content-retention.spec.js",
+      "title": "text and n-gram retention create edit expert mobile"
+    },
+    {
+      "file": "workspace-content-retention.spec.js",
+      "title": "retention execution preparation and removal desktop"
+    },
+    {
+      "file": "workspace-content-retention.spec.js",
+      "title": "retention execution preparation and removal mobile"
+    },
+    {
+      "file": "workspace-protection-batch.spec.js",
+      "title": "historical protection batch, failure, retry and resume desktop"
+    },
+    {
+      "file": "workspace-protection-batch.spec.js",
+      "title": "historical protection batch, failure, retry and resume mobile"
+    },
+    {
+      "file": "workspace-cleanup.spec.js",
+      "title": "protection cleanup status and unrelated progress desktop"
+    },
+    {
+      "file": "workspace-cleanup.spec.js",
+      "title": "protection cleanup status and unrelated progress mobile"
     }
   ]
 }

@@ -130,6 +130,11 @@ func (w *Worker) OnMessage(m types.Message) (interface{}, error) {
 }
 func (w *Worker) OnMessageContext(ctx context.Context, m types.Message) (interface{}, error) {
 	if w.Kind == "cleanup" {
+		if maintenance, ok := w.Store.(interface {
+			Maintain(context.Context, time.Time) error
+		}); ok {
+			return nil, maintenance.Maintain(ctx, time.Now())
+		}
 		now := time.Now()
 		if now.Before(w.nextCleanup) {
 			return nil, nil
@@ -264,8 +269,16 @@ func (w *Worker) OnMessageContext(ctx context.Context, m types.Message) (interfa
 				records = append(records, report.URL{URI: r.URI, Origin: base})
 			}
 		}
-		if err := w.Reporter.Discover(ctx, records); err != nil {
-			return nil, err
+		var reportErr error
+		if writer, ok := w.Reporter.(interface {
+			RecordDiscovery(context.Context, string, message.CompositeAnalysis, []report.URL) error
+		}); ok {
+			reportErr = writer.RecordDiscovery(ctx, m.ID, c, records)
+		} else {
+			reportErr = w.Reporter.Discover(ctx, records)
+		}
+		if reportErr != nil {
+			return nil, reportErr
 		}
 	}
 	if gatewayBlocked {

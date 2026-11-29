@@ -27,20 +27,22 @@ func protectionSummary(s protection.State) map[string]interface{} {
 	for n := range s.Incidents {
 		s.Incidents[n].Entries = nil
 	}
-	return map[string]interface{}{"health": s.Health, "revision": s.Revision, "inspection_memory_mib": s.InspectionMiB, "lists": lists, "rules": s.Rules, "incidents": s.Incidents}
+	return map[string]interface{}{"recovery_copies": s.RecoveryCopies, "health": s.Health, "revision": s.Revision, "inspection_memory_mib": s.InspectionMiB, "lists": lists, "rules": s.Rules, "rules_version": s.RulesVersion, "incidents": s.Incidents}
 }
 func (w *Workspace) handleProtection(ctx context.Context, raw json.RawMessage) (interface{}, error) {
 	var r struct {
-		Action    string            `json:"action"`
-		Revision  uint64            `json:"revision"`
-		ID        string            `json:"id"`
-		Token     string            `json:"token"`
-		List      protection.List   `json:"list"`
-		Rules     []protection.Rule `json:"rules"`
-		Confirmed bool              `json:"confirmed"`
-		MemoryMiB int               `json:"inspection_memory_mib"`
-		Offset    int               `json:"offset"`
-		Query     string            `json:"query"`
+		Copy      protection.RecoveryCopy  `json:"copy"`
+		Proof     protection.RecoveryProof `json:"proof"`
+		Action    string                   `json:"action"`
+		Revision  uint64                   `json:"revision"`
+		ID        string                   `json:"id"`
+		Token     string                   `json:"token"`
+		List      protection.List          `json:"list"`
+		Rules     []protection.Rule        `json:"rules"`
+		Confirmed bool                     `json:"confirmed"`
+		MemoryMiB int                      `json:"inspection_memory_mib"`
+		Offset    int                      `json:"offset"`
+		Query     string                   `json:"query"`
 	}
 	if e := json.Unmarshal(raw, &r); e != nil {
 		return nil, e
@@ -56,6 +58,20 @@ func (w *Workspace) handleProtection(ctx context.Context, raw json.RawMessage) (
 	}
 	s := w.protection.Configuration()
 	switch r.Action {
+	case "recovery_status":
+		return w.protection.RecoveryStatus(), nil
+	case "recovery_policy":
+		return w.protection.RecoveryPolicy(), nil
+	case "recovery_register":
+		if e := w.protection.RegisterRecovery(r.Revision, r.Copy); e != nil {
+			return nil, e
+		}
+		return protectionSummary(w.protection.PublicSnapshot()), nil
+	case "recovery_verify":
+		if e := w.protection.VerifyRecovery(r.Revision, r.ID, r.Proof); e != nil {
+			return nil, e
+		}
+		return protectionSummary(w.protection.PublicSnapshot()), nil
 	case "", "state":
 		return protectionSummary(s), nil
 	case "match":
@@ -256,16 +272,7 @@ func (w *Workspace) handleProtection(ctx context.Context, raw json.RawMessage) (
 		}
 		return protectionSummary(w.protection.PublicSnapshot()), nil
 	case "retry":
-		incident, e := w.protection.PrivateIncident(r.ID)
-		if e != nil {
-			return nil, e
-		}
-		if incident.State != "failed" {
-			return nil, fmt.Errorf("failed incident not found")
-		}
-		incident.State = "pending"
-		incident.Error = ""
-		if e = w.protection.SetIncident(incident); e != nil {
+		if e := w.protection.RetryIncident(r.ID); e != nil {
 			return nil, e
 		}
 		return protectionSummary(w.protection.PublicSnapshot()), nil

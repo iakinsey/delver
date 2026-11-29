@@ -158,7 +158,7 @@ func (w *Workspace) checkRun(id string, slot *crawlSlot) {
 	} else {
 		slot.stable = 0
 	}
-	if slot.stable >= 3 {
+	if slot.stable >= 3 && !w.protectionCleanupRunning() {
 		if err := stopSupervisor(s); err != nil {
 			s.mu.Lock()
 			s.lastError = err.Error()

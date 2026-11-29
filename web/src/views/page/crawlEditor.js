@@ -1,3 +1,6 @@
+import { reclamationSettings } from "./storageSettings";
+import { ExpertStorage } from "./expertStorage";
+import { MaintenanceControls } from "./maintenanceControls";
 import { RepeatedSettings, ExpertRepeatedSettings } from "./repeatedSettings";
 import { RepeatedFamilies } from "./repeatedFamilies";
 import { TrapSettings } from "./trapSettings";
@@ -62,7 +65,7 @@ export function Field({ label, children }) {
       <label htmlFor={id}>{label}</label>
       {React.Children.map(children, (child) =>
         React.isValidElement(child) &&
-        ["input", "textarea"].includes(child.type)
+        ["input", "textarea", "select"].includes(child.type)
           ? React.cloneElement(child, { id })
           : child,
       )}
@@ -79,6 +82,7 @@ export function CrawlEditor({
   execution,
 }) {
   const d = editor.definition,
+    reclamation = reclamationSettings(d.reclamation),
     [seeds, setSeeds] = useState(d.seeds.join("\n")),
     [feeds, setFeeds] = useState(d.feeds.join("\n")),
     [url, setURL] = useState(""),
@@ -174,6 +178,16 @@ export function CrawlEditor({
               onBusy={setFetchApplying}
               disabled={busy}
             />
+            <ExpertStorage
+              onBusy={setFetchApplying}
+              pipeline={editor.pipeline}
+              disabled={locked || fetchApplying}
+              onApply={(pipeline) => setEditor((old) => ({ ...old, pipeline }))}
+              onError={onError}
+            />
+            {editor.record && (
+              <MaintenanceControls record={editor.record} onError={onError} />
+            )}
             <ExpertQueueCacheSettings
               disabled={fetchApplying}
               pipeline={editor.pipeline}
@@ -677,6 +691,101 @@ export function CrawlEditor({
                 </Field>
               </div>
             </details>
+            {editor.record && (
+              <MaintenanceControls
+                record={editor.record}
+                historyOptions={d.history}
+                onError={onError}
+              />
+            )}
+            <h3>Saved history</h3>
+            <label className="crawl-check">
+              <input
+                type="checkbox"
+                checked={d.retain_text_content || false}
+                onChange={(e) => set({ retain_text_content: e.target.checked })}
+              />
+              Retain text content and n-grams
+            </label>
+            <label className="crawl-check">
+              <input
+                type="checkbox"
+                checked={d.history?.enabled || false}
+                onChange={(e) =>
+                  set({
+                    history: {
+                      ...(d.history || { segment_bytes: 8388608 }),
+                      enabled: e.target.checked,
+                    },
+                  })
+                }
+              />
+              Compress closed history segments
+            </label>
+            <Field label="History segment size (MiB)">
+              <input
+                required
+                type="number"
+                step="any"
+                min="1"
+                max="64"
+                value={(d.history?.segment_bytes || 8388608) / 1048576}
+                onChange={(e) =>
+                  set({
+                    history: {
+                      ...(d.history || { enabled: false }),
+                      segment_bytes: Number(e.target.value) * 1048576,
+                    },
+                  })
+                }
+              />
+            </Field>
+            <h3>Storage reclamation</h3>
+            <Field label="Reclamation interval">
+              <input
+                required
+                value={reclamation.interval}
+                onChange={(e) =>
+                  set({
+                    reclamation: {
+                      ...reclamation,
+                      interval: e.target.value,
+                    },
+                  })
+                }
+              />
+            </Field>
+            <Field label="Reclamation work budget">
+              <input
+                required
+                value={reclamation.budget}
+                onChange={(e) =>
+                  set({
+                    reclamation: {
+                      ...reclamation,
+                      budget: e.target.value,
+                    },
+                  })
+                }
+              />
+            </Field>
+            <Field label="Reclamation files per pass">
+              <input
+                required
+                type="number"
+                min="1"
+                max="128"
+                value={reclamation.max_files}
+                onChange={(e) =>
+                  set({
+                    reclamation: {
+                      ...reclamation,
+                      max_files: Number(e.target.value),
+                    },
+                  })
+                }
+              />
+            </Field>
             <h3>Retention</h3>
             <Lifetime
               label="Completed records"

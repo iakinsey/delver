@@ -3,6 +3,9 @@ package application
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"github.com/iakinsey/delver/types"
 	"github.com/iakinsey/delver/types/errs"
 	"time"
@@ -35,6 +38,26 @@ func (w *Workspace) acceptWorkflow(r *CrawlRecord, slot *crawlSlot, action strin
 	key := id
 	if len(details) > 0 && len(r.Runs) > 0 {
 		runID = r.Runs[len(r.Runs)-1].ID
+		var selection struct {
+			RunID string `json:"run_id"`
+		}
+		if len(details[0].Input) > 0 {
+			if e := json.Unmarshal(details[0].Input, &selection); e != nil {
+				return nil, e
+			}
+			if selection.RunID != "" {
+				found := false
+				for _, run := range r.Runs {
+					if run.ID == selection.RunID {
+						found = true
+					}
+				}
+				if !found {
+					return nil, errs.NewRequestError("run not found")
+				}
+				runID = selection.RunID
+			}
+		}
 		key = runID + ":" + id
 	}
 	if existing := r.Operations[key]; existing != nil {
@@ -80,7 +103,13 @@ func (w *Workspace) acceptWorkflow(r *CrawlRecord, slot *crawlSlot, action strin
 	w.background.Add(1)
 	go func() {
 		defer w.background.Done()
-		if action != "repeated_analyze" && action != "repeated_override" {
+		var cleanupError error
+		if action != "repeated_analyze" && action != "repeated_override" && !isMaintenance(action) {
+			var release func()
+			release, cleanupError = w.holdProtectionCleanup(w.ctx)
+			if release != nil {
+				defer release()
+			}
 			slot.mu.Lock()
 			defer slot.mu.Unlock()
 		}
@@ -88,6 +117,9 @@ func (w *Workspace) acceptWorkflow(r *CrawlRecord, slot *crawlSlot, action strin
 		op.State = "running"
 		err := w.saveLocked()
 		w.mu.Unlock()
+		if err == nil {
+			err = cleanupError
+		}
 		if err == nil {
 			if w.ctx.Err() != nil {
 				err = w.ctx.Err()
@@ -104,11 +136,23 @@ func (w *Workspace) acceptWorkflow(r *CrawlRecord, slot *crawlSlot, action strin
 			if r.Expert != nil {
 				op.Error = sanitizeText(op.Error, *r.Expert)
 			}
+			if op.CancelRequested && errors.Is(err, context.Canceled) {
+				op.State = "cancelled"
+				op.Error = ""
+			}
 		}
 		op.Updated = time.Now().Unix()
 		if err := w.saveLocked(); err != nil {
 			op.State = "failed"
 			op.Error = "Could not persist operation completion: " + err.Error()
+		}
+		if action == "storage_audit" {
+			if stream := w.storageAudits[r.ID+":"+op.ID]; stream != nil {
+				if op.State == "failed" && err == nil {
+					err = fmt.Errorf("%s", op.Error)
+				}
+				stream.done <- err
+			}
 		}
 	}()
 	copy := *op
@@ -128,6 +172,18 @@ func (w *Workspace) crawlOperations(ctx context.Context, r *CrawlRecord, slot *c
 // All accepted commands execute under the same per-crawl slot lock.
 func (w *Workspace) executeWorkflow(r *CrawlRecord, slot *crawlSlot, action string, revision uint64, op *Operation) error {
 	switch action {
+	case "text_remove":
+		return w.executeTextRemoval(r, slot, op)
+	case "text_prepare":
+		return w.executeTextPreparation(r, slot, op)
+	case "history_convert":
+		return w.executeHistoryConvert(r, slot, op)
+	case "protection_reassess":
+		return w.executeProtectionReassessment(r, slot, op)
+	case "storage_audit":
+		return w.executeStorageAudit(r, slot, op)
+	case "storage_reclaim":
+		return w.executeStorageReclaim(r, slot, op)
 	case "repeated_override":
 		return w.executeRepeatedOverride(w.ctx, r, slot, op)
 	case "repeated_analyze":

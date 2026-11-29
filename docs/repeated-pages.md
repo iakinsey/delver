@@ -37,6 +37,12 @@ must meet their thresholds; structure or graph enclosure alone is insufficient.
 Oversized or unavailable inputs are unclassified, with coverage reasons recorded.
 The profile bounds do not truncate an input into an apparently matching profile.
 
+Redirected responses are profiled under their final content URL and exact host.
+The requesting host does not borrow the final page's evidence, membership, or
+independent-site credit. A gateway host can still fold when its own saved pages
+independently meet the normal structure, text, destination, and dominance checks.
+Failed deliveries do not evict retained eligible content observations.
+
 Family confirmation requires evidence from three canonical sites. Subdomains of
 one registrable domain or onion service count as one site. Page membership and
 host dominance are distinct. Folding requires one confirmed, non-exempt family
@@ -67,14 +73,29 @@ prototypes are removed when their observation windows expire.
 
 ## Reports, analysis, and graphs
 
-Reports contains searchable family inspection. Crawl configuration contains
+Network contains searchable family inspection. Crawl configuration contains
 **Exempt**, **Re-enable**, and **Analyze stored results**. Mutations use the existing
 revision-checked operation journal. Analysis reads successful saved JSONL analyses
 without fetching pages, checkpoints its byte position, and supports cancellation
-and resumption. Missing, malformed, oversized, and protected records are counted.
-An interrupted operation can resume from its last checkpoint. Rewritten result
+and resumption. Missing, malformed, oversized, and protected records are counted. Successful
+records without a valid final-location field are unavailable for historical
+classification; ownership is not inferred from the requested URL.
+An interrupted operation can resume from its last checkpoint. Profile version 3
+rebuilds prior classifications through the existing bounded routing migration;
+start a new stored analysis after this upgrade. A checkpoint from a different
+profile version is rejected rather than reported complete. Older successes can
+fill missing first-party evidence after a later failed/forwarded delivery, while
+newer live content and delivery routing remain authoritative. Rewritten result
 files restart the scan with idempotent replay. Newer live observations take
 precedence over older history.
+
+Historical analysis prepares at most 64 compact profiles per reader pass and
+commits them together before saving the byte checkpoint. It does not retain page
+bodies in the batch. Oversized transactions split and replay idempotently; a late
+protection block causes individual rechecks so unrelated records are retained.
+Live response acknowledgments are unchanged. The commit phase can be measured
+with `go test ./frontier -run '^$' -bench '^BenchmarkRepeatedHistoricalCommit$'
+-benchtime=1x`; set `TMPDIR` to persistent storage to measure durable writes.
 
 Graph generation's **Fold repeated-page families** option defaults off. Raw input
 limits and additional membership memory are checked before aggregation. Eligible
@@ -116,3 +137,11 @@ Canonical identity still controls independent-site confirmation and shared site
 budgets. A custom pipeline with multiple frontiers is unsupported when this
 policy is enabled; preparation rejects that combination rather than merging
 independent projection journals.
+
+A stored-data folding check is available with `make test-repeated-history
+REPEATED_PROFILES=/path/profiles.jsonl.gz REPEATED_GRAPH=/path/graph.json
+REPEATED_TARGETS=/path/hosts.txt VALIDATION_ROOT=/private/evidence`. Profiles are
+computed locally from saved successful analyses and contain hashes, not bodies.
+The check has no network client, verifies that target hosts actually become family
+members and remain present in raw mode, and rejects borrowed redirect evidence.
+These private inputs and generated evidence must remain outside Git.

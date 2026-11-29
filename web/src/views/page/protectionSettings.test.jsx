@@ -115,3 +115,29 @@ it("loads report pages separately and exports the full server record", async () 
   });
   expect(screen.getByRole("button", { name: "Next sites" })).toBeDisabled();
 });
+
+it("renders a disabled phrase rule with a null list and saves edited phrases", async () => {
+  workspaceAPI.mockResolvedValue({
+    ...snapshot,
+    rules: [{ ...snapshot.rules[0], enabled: false, phrases: null }],
+  });
+  render(<ProtectionSettings section="restricted" onError={vi.fn()} />);
+  const phrases = await screen.findByLabelText("Phrases 1");
+  expect(phrases).toHaveValue("");
+  fireEvent.change(phrases, { target: { value: "ordinary synthetic marker" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save rules" }));
+  await waitFor(() =>
+    expect(workspaceAPI).toHaveBeenCalledWith(
+      "protection",
+      expect.objectContaining({
+        action: "rules",
+        rules: [
+          expect.objectContaining({
+            enabled: false,
+            phrases: ["ordinary synthetic marker"],
+          }),
+        ],
+      }),
+    ),
+  );
+});

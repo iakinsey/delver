@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -45,6 +46,8 @@ type repeatedSite struct {
 	LastLive int64                 `json:"last_live"`
 }
 type repeatedPage struct {
+	Reason    string `json:"reason,omitempty"`
+	LastLive  int64  `json:"last_live,omitempty"`
 	ID        int64  `json:"id"`
 	URI       string `json:"uri"`
 	Site      string `json:"site"`
@@ -95,19 +98,41 @@ func (s *Store) OutcomeAnalysis(ctx context.Context, id string, c message.Compos
 		uris = append(uris, c.EffectiveURI)
 	}
 	return s.policy.GuardMany(uris, func() error {
-		return s.outcome(c.FetcherResponse, func(tx *badger.Txn) error { return s.observeRepeated(tx, profile, reason, true, 0) })
+		return s.outcome(c.FetcherResponse, func(tx *badger.Txn) error {
+			if err := s.observeRepeated(tx, profile, reason, true, 0); err != nil {
+				return err
+			}
+			return s.recordRepeatedForward(tx, profile, true, 0)
+		})
 	})
 }
 
 // AnalyzeRepeated is also used by the resumable stored-results operation. Its
 // epoch prevents old files from replacing observations made live during a job.
 func (s *Store) AnalyzeRepeated(ctx context.Context, id string, c message.CompositeAnalysis, links []string, epoch int64) error {
-	if err := ctx.Err(); err != nil {
+	prepared, err := s.PrepareRepeatedAnalysis(ctx, id, c, links)
+	if err != nil {
 		return err
+	}
+	return s.AnalyzeRepeatedBatch(ctx, []RepeatedAnalysis{prepared}, epoch)
+}
+
+// RepeatedAnalysis retains compact prepared evidence, never response bodies.
+// Values belong to the store that prepared them.
+type RepeatedAnalysis struct {
+	owner   *Store
+	profile repetition.Profile
+	reason  string
+	uris    []string
+}
+
+func (s *Store) PrepareRepeatedAnalysis(ctx context.Context, id string, c message.CompositeAnalysis, links []string) (RepeatedAnalysis, error) {
+	if err := ctx.Err(); err != nil {
+		return RepeatedAnalysis{}, err
 	}
 	p := s.repeatedSettings()
 	if p.Mode == "off" {
-		return fmt.Errorf("repeated-page analysis is off")
+		return RepeatedAnalysis{}, fmt.Errorf("repeated-page analysis is off")
 	}
 	profile, reason := repetition.Build(c, links, p)
 	if profile.Event == "" {
@@ -117,11 +142,55 @@ func (s *Store) AnalyzeRepeated(ctx context.Context, id string, c message.Compos
 	if c.EffectiveURI != "" {
 		uris = append(uris, c.EffectiveURI)
 	}
-	return s.policy.GuardMany(uris, func() error {
+	return RepeatedAnalysis{s, profile, reason, uris}, nil
+}
+
+// AnalyzeRepeatedBatch commits an existing bounded reader pass together. The
+// caller checkpoints only after this returns. Failed/partial split commits can
+// be replayed through the same delivery identities.
+func (s *Store) AnalyzeRepeatedBatch(ctx context.Context, batch []RepeatedAnalysis, epoch int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(batch) > 128 {
+		return fmt.Errorf("repeated-page analysis batch exceeds 128 records")
+	}
+	if len(batch) == 0 {
+		return nil
+	}
+	uris := make([]string, 0, len(batch)*2)
+	for _, item := range batch {
+		if item.owner != s {
+			return fmt.Errorf("repeated-page analysis belongs to another store")
+		}
+		uris = append(uris, item.uris...)
+	}
+	err := s.policy.GuardMany(uris, func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		return s.update(func(tx *badger.Txn) error { return s.observeRepeated(tx, profile, reason, epoch == 0, epoch) })
+		return s.update(func(tx *badger.Txn) error {
+			for _, item := range batch {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := s.observeRepeated(tx, item.profile, item.reason, epoch == 0, epoch); err != nil {
+					return err
+				}
+				if err := s.recordRepeatedForward(tx, item.profile, epoch == 0, epoch); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
 	})
+	if errors.Is(err, badger.ErrTxnTooBig) && len(batch) > 1 {
+		middle := len(batch) / 2
+		if err = s.AnalyzeRepeatedBatch(ctx, batch[:middle], epoch); err != nil {
+			return err
+		}
+		return s.AnalyzeRepeatedBatch(ctx, batch[middle:], epoch)
+	}
+	return err
 }
 
 func (s *Store) matchRepeated(tx *badger.Txn, p repetition.Profile) (string, error) {
@@ -172,7 +241,10 @@ func (s *Store) matchRepeated(tx *badger.Txn, p repetition.Profile) (string, err
 		}
 	}
 	if familyID == "" {
-		familyID = repeatedDigest(struct{ Structure, Text trap.HashVector }{p.Structure, p.Text})
+		familyID = repeatedDigest(struct {
+			Structure, Text trap.HashVector
+			Destinations    repetition.DestinationVector
+		}{p.Structure, p.Text, p.Destinations})
 		if err := repeatedRead(tx, "repeated/family/"+familyID, &family); err != nil {
 			return "", err
 		}
@@ -185,6 +257,7 @@ func (s *Store) matchRepeated(tx *badger.Txn, p repetition.Profile) (string, err
 	was := family.Epoch == s.repeatedEpoch && family.Confirmed && !family.Exempt
 	if family.Epoch != s.repeatedEpoch {
 		family.Evidence = nil
+		family.Sites = 0
 		family.Epoch = s.repeatedEpoch
 	}
 	family.Evidence = append(family.Evidence, repeatedEvidence{p.Site, repeatedObservation{URI: p.URI, Event: p.Event, Family: familyID, Timestamp: p.Timestamp, QueuedAt: p.QueuedAt, Eligible: true}})
@@ -220,15 +293,19 @@ func (s *Store) observeRepeated(tx *badger.Txn, p repetition.Profile, reason str
 	if page.Epoch == s.repeatedEpoch && page.Event != "" && page.Event == p.Event {
 		return nil
 	}
-	if page.Timestamp > p.Timestamp || page.Timestamp == p.Timestamp && page.QueuedAt > p.QueuedAt {
+	// An older successful origin response may fill missing evidence after a
+	// newer failure/forward. It must not replace the newer delivery's routing.
+	evidenceOnly := !live && reason == "" && page.Epoch == s.repeatedEpoch && page.Reason != "" &&
+		(page.Timestamp > p.Timestamp || page.Timestamp == p.Timestamp && page.QueuedAt > p.QueuedAt)
+	if page.Epoch == s.repeatedEpoch && (page.Timestamp > p.Timestamp || page.Timestamp == p.Timestamp && page.QueuedAt > p.QueuedAt) && !evidenceOnly {
+		return nil
+	}
+	if page.Epoch == s.repeatedEpoch && !live && epoch > 0 && page.LastLive >= epoch && !evidenceOnly {
 		return nil
 	}
 	var host repeatedSite
 	if err := repeatedRead(tx, "repeated/site/"+p.Site, &host); err != nil {
 		return err
-	}
-	if !live && epoch > 0 && host.LastLive >= epoch {
-		return nil
 	}
 	for _, o := range host.Window {
 		if host.Epoch == s.repeatedEpoch && o.Event == p.Event {
@@ -266,16 +343,21 @@ func (s *Store) observeRepeated(tx *badger.Txn, p repetition.Profile, reason str
 		}
 		return v
 	}
-	oldCounts := counts(host.Window)
 	if host.Epoch != s.repeatedEpoch {
 		host.Window = nil
 	}
+	oldCounts := counts(host.Window)
 	oldWindow := append([]repeatedObservation{}, host.Window...)
 	oldActive, err := s.repeatedFamilyActive(tx, page.Family)
 	if err != nil {
 		return err
 	}
-	host.Window = append(host.Window, repeatedObservation{URI: p.URI, Reason: reason, Event: p.Event, Family: familyID, Timestamp: p.Timestamp, QueuedAt: p.QueuedAt, Eligible: reason == ""})
+	// Failed deliveries contain no new content. Unknown successful content
+	// still occupies the bounded observation window, as before; it must not
+	// preserve an old family indefinitely when a site's material changes.
+	if reason != "unsuccessful" && reason != "invalid_uri" && reason != "invalid_effective_uri" {
+		host.Window = append(host.Window, repeatedObservation{URI: p.URI, Reason: reason, Event: p.Event, Family: familyID, Timestamp: p.Timestamp, QueuedAt: p.QueuedAt, Eligible: reason == ""})
+	}
 	sort.SliceStable(host.Window, func(i, j int) bool {
 		a, b := host.Window[i], host.Window[j]
 		if a.Timestamp != b.Timestamp {
@@ -378,7 +460,13 @@ func (s *Store) observeRepeated(tx *badger.Txn, p repetition.Profile, reason str
 			return err
 		}
 	}
-	current := repeatedPage{ID: page.ID, URI: p.URI, Site: p.Site, Family: familyID, Event: p.Event, Timestamp: p.Timestamp, QueuedAt: p.QueuedAt, Epoch: s.repeatedEpoch}
+	current := repeatedPage{ID: page.ID, URI: p.URI, Site: p.Site, Family: familyID, Event: p.Event, Timestamp: p.Timestamp, QueuedAt: p.QueuedAt, Epoch: s.repeatedEpoch, Reason: reason}
+	if live {
+		current.LastLive = time.Now().UnixNano()
+	}
+	if evidenceOnly {
+		current = page
+	}
 	if err := write(tx, key, current); err != nil {
 		return err
 	}
@@ -738,6 +826,9 @@ func (s *Store) RepeatedPages(ctx context.Context, query, after string, limit in
 				if err := read(tx, key, &h); err != nil {
 					return err
 				}
+				if h.Epoch != s.repeatedEpoch {
+					continue
+				}
 				for _, o := range h.Window {
 					if o.Family == "" || seen[o.Family] {
 						continue
@@ -879,9 +970,17 @@ func (s *Store) RepeatedMembers(ctx context.Context, family, query, after string
 			if err := repeatedRead(tx, "repeated/site/"+key, &h); err != nil {
 				return err
 			}
-			var count int
-			if err := read(tx, string(it.Item().Key()), &count); err != nil {
-				return err
+			if h.Epoch != s.repeatedEpoch {
+				continue
+			}
+			count := 0
+			for _, observation := range h.Window {
+				if observation.Family == family {
+					count++
+				}
+			}
+			if count == 0 {
+				continue
 			}
 			h.FamilyObservations = count
 			out.Hosts = append(out.Hosts, h.Host)

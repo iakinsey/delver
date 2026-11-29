@@ -39,6 +39,11 @@ func (s *Store) purgeRepeated(ctx context.Context, match func(string) bool) erro
 					if err := it.Item().Value(func(b []byte) error { raw = append([]byte{}, b...); return nil }); err != nil {
 						return err
 					}
+					decoded, decodeErr := decodeStored(key, raw)
+					if decodeErr != nil {
+						return decodeErr
+					}
+					raw = decoded
 					changed := false
 					for _, part := range strings.Split(key, "/") {
 						if strings.Contains(part, ".") && match(site.HTTPURL(part)) {
@@ -90,6 +95,7 @@ func (s *Store) purgeRepeated(ctx context.Context, match func(string) bool) erro
 			if err != nil {
 				return err
 			}
+			protection.CleanupScanned(ctx, int64(n))
 			if n < 128 {
 				break
 			}

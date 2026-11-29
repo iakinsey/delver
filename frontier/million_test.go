@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -203,6 +204,16 @@ func TestFrontierMillionURLs(t *testing.T) {
 		s, params = repeatedMillionUpgrade(t, s, params, n, emit)
 	}
 	probe("million_active")
+	auditBefore, e := s.Audit(ctx, io.Discard, nil)
+	require.NoError(t, e)
+	gcBefore := s.ReclamationStats()
+	require.NoError(t, s.Reclaim(ctx))
+	gcAfter := s.ReclamationStats()
+	auditAfter, e := s.Audit(ctx, io.Discard, nil)
+	require.NoError(t, e)
+	require.Equal(t, auditBefore.LogicalSHA256, auditAfter.LogicalSHA256)
+	require.Equal(t, auditBefore.LiveKeys, auditAfter.LiveKeys)
+	emit("million_reclamation", map[string]interface{}{"logical_sha256": auditBefore.LogicalSHA256, "live_keys": auditBefore.LiveKeys, "gc_files": gcAfter.Files - gcBefore.Files, "reclaimed_allocated_bytes": gcAfter.ReclaimedBytes - gcBefore.ReclaimedBytes})
 
 	// Verify bounded progress past cooling prefixes on the actual million-record
 	// indexes, without consuming requests or changing the lifecycle cohort.

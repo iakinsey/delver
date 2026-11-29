@@ -79,11 +79,16 @@ func TestWorkspaceReportRecordsHTTPReceiptsAndHostEdges(t *testing.T) {
 	defer w.Close()
 	restored := workspaceCall(t, w, "report", map[string]interface{}{"crawl_id": id, "run_id": runID}).(map[string]interface{})
 	require.Equal(t, counts, restored["counts"])
-	// Remove only the new reporting database to reproduce an older run. Retained
-	// frontier and JSONL data must backfill without changing crawl state.
+	// Remove the reporting database offline to reproduce an older run. Closing
+	// first also waits for metadata importers; unlinking an open SQLite database
+	// would test an unsupported external file mutation rather than migration.
+	require.NoError(t, w.Close())
 	for _, suffix := range []string{"", "-wal", "-shm"} {
 		os.Remove(path + suffix)
 	}
+	w, e = NewWorkspace(context.Background(), options)
+	require.NoError(t, e)
+	defer w.Close()
 	workspaceCall(t, w, "report", map[string]interface{}{"crawl_id": id})
 	deadline := time.Now().Add(10 * time.Second)
 	var imported map[string]interface{}

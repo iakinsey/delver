@@ -4,6 +4,7 @@ import "./theme.css";
 import Header from "./views/header";
 import NetworkGraph from "./views/page/networkGraph";
 import CrawlReport from "./views/page/crawlReport";
+import CrawlLogs from "./views/page/crawlLogs";
 import { WorkspaceLanding } from "./views/page/workspace";
 import {
   BrowserRouter as Router,
@@ -19,8 +20,23 @@ createRoot(document.getElementById("root")).render(
       <Route exact path="/crawls/:crawlId/network">
         <NetworkGraph />
       </Route>
-      <Route exact path="/crawls/:crawlId/report">
+      <Route
+        exact
+        path="/crawls/:crawlId/report"
+        render={({ match, location }) => (
+          <Redirect
+            to={{
+              pathname: `/crawls/${match.params.crawlId}/search`,
+              search: location.search,
+            }}
+          />
+        )}
+      />
+      <Route exact path="/crawls/:crawlId/search">
         <CrawlReport />
+      </Route>
+      <Route exact path="/crawls/:crawlId/logs">
+        <CrawlLogs />
       </Route>
       <Route exact path={["/", "/crawls/:crawlId", "/workspace/configuration"]}>
         <WorkspaceLanding />

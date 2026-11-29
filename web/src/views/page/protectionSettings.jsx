@@ -1,3 +1,7 @@
+import CleanupStatus from "./cleanupStatus";
+import { uuid4 } from "../../util";
+import { RecoveryCopies } from "./recoveryCopies";
+import { MaintenanceControls } from "./maintenanceControls";
 import React, { useEffect, useState } from "react";
 import { workspaceAPI } from "./crawlApi";
 import { Field } from "./crawlEditor";
@@ -38,6 +42,11 @@ export function ProtectionSettings({ section, onError }) {
   useEffect(() => {
     perform(load);
   }, []);
+  const editRule = (index, values) =>
+    setState((s) => ({
+      ...s,
+      rules: s.rules.map((r, i) => (i === index ? { ...r, ...values } : r)),
+    }));
   const edit = (key, value) => {
     setEditor((e) => ({ ...e, [key]: value }));
     setPreview(null);
@@ -93,6 +102,17 @@ export function ProtectionSettings({ section, onError }) {
         <button disabled={busy} onClick={() => perform(load)}>
           Reload
         </button>
+        {section !== "blocklists" && (
+          <>
+            <MaintenanceControls protection onError={onError} />
+            <RecoveryCopies
+              state={state}
+              call={call}
+              onState={setState}
+              onError={onError}
+            />
+          </>
+        )}
         {section === "blocklists" ? (
           <>
             <Field label="Search lists">
@@ -399,7 +419,12 @@ export function ProtectionSettings({ section, onError }) {
                   setState(
                     await call("rules", {
                       revision: state.revision,
-                      rules: state.rules,
+                      rules: state.rules.map((r) => ({
+                        ...r,
+                        phrases: r.phrases?.filter((v) => v.trim()),
+                        groups: r.groups?.map((g) => g.filter((v) => v.trim())),
+                        exclusions: r.exclusions?.filter((v) => v.trim()),
+                      })),
                     }),
                   ),
                 );
@@ -437,22 +462,134 @@ export function ProtectionSettings({ section, onError }) {
                     />
                     Enabled {r.name || r.id}
                   </label>
-                  <Field label={`Phrases ${n + 1}`}>
-                    <textarea
-                      required
-                      value={r.phrases.join("\n")}
+                  <Field label={`Rule mode ${n + 1}`}>
+                    <select
+                      value={r.mode || "phrase"}
                       onChange={(e) =>
-                        setState((s) => ({
-                          ...s,
-                          rules: s.rules.map((x, i) =>
-                            i === n
-                              ? { ...x, phrases: e.target.value.split("\n") }
-                              : x,
-                          ),
-                        }))
+                        editRule(
+                          n,
+                          e.target.value === "context"
+                            ? {
+                                mode: "context",
+                                version: 2,
+                                window_tokens: 32,
+                                groups: [[""], [""], [""]],
+                                exclusions: [],
+                                phrases: [],
+                              }
+                            : {
+                                mode: "phrase",
+                                version: 1,
+                                phrases: [""],
+                                groups: undefined,
+                                window_tokens: undefined,
+                                exclusions: undefined,
+                              },
+                        )
                       }
-                    />
+                    >
+                      <option value="phrase">Phrase</option>
+                      <option value="context">Context</option>
+                    </select>
                   </Field>
+                  <p>Rule version {r.version || 1}</p>
+                  {r.mode === "context" ? (
+                    <>
+                      {[
+                        "Underage indicators",
+                        "Sexual-content indicators",
+                        "Distribution indicators",
+                      ].map((label, g) => (
+                        <Field key={label} label={`${label} ${n + 1}`}>
+                          <textarea
+                            required
+                            value={(r.groups?.[g] || []).join("\n")}
+                            onChange={(e) =>
+                              editRule(n, {
+                                groups: [0, 1, 2].map((i) =>
+                                  i === g
+                                    ? e.target.value.split("\n")
+                                    : r.groups?.[i] || [],
+                                ),
+                              })
+                            }
+                          />
+                        </Field>
+                      ))}
+                      <Field label={`Context window ${n + 1}`}>
+                        <input
+                          type="number"
+                          required
+                          min="4"
+                          max="128"
+                          value={r.window_tokens ?? 32}
+                          onChange={(e) =>
+                            editRule(n, {
+                              window_tokens: Number(e.target.value),
+                            })
+                          }
+                        />
+                      </Field>
+                      <Field label={`Context exclusions ${n + 1}`}>
+                        <textarea
+                          value={(r.exclusions || []).join("\n")}
+                          onChange={(e) =>
+                            editRule(n, {
+                              exclusions: e.target.value
+                                .split("\n")
+                                .filter((v) => v.trim()),
+                            })
+                          }
+                        />
+                      </Field>
+                    </>
+                  ) : (
+                    <>
+                      <Field label={`Phrases ${n + 1}`}>
+                        <textarea
+                          required
+                          value={(r.phrases || []).join("\n")}
+                          onChange={(e) =>
+                            setState((s) => ({
+                              ...s,
+                              rules: s.rules.map((x, i) =>
+                                i === n
+                                  ? {
+                                      ...x,
+                                      phrases: e.target.value.split("\n"),
+                                    }
+                                  : x,
+                              ),
+                            }))
+                          }
+                        />
+                      </Field>
+                      <Field label={`Context window ${n + 1}`}>
+                        <input
+                          type="number"
+                          required
+                          min="4"
+                          max="128"
+                          value={r.window_tokens || 32}
+                          onChange={(e) =>
+                            editRule(n, {
+                              window_tokens: Number(e.target.value),
+                            })
+                          }
+                        />
+                      </Field>
+                      <Field label={`Context exclusions ${n + 1}`}>
+                        <textarea
+                          value={(r.exclusions || []).join("\n")}
+                          onChange={(e) =>
+                            editRule(n, {
+                              exclusions: e.target.value.split("\n"),
+                            })
+                          }
+                        />
+                      </Field>
+                    </>
+                  )}
                   <button
                     type="button"
                     onClick={() =>
@@ -474,7 +611,7 @@ export function ProtectionSettings({ section, onError }) {
                     rules: [
                       ...s.rules,
                       {
-                        id: crypto.randomUUID(),
+                        id: uuid4(),
                         name: "",
                         enabled: true,
                         phrases: [""],
@@ -559,6 +696,15 @@ export function ProtectionSettings({ section, onError }) {
         {incident && (
           <section aria-label="Incident report">
             <h3>Incident report</h3>
+            <CleanupStatus
+              rows={[
+                {
+                  id: incident.id,
+                  state: incident.state,
+                  progress: incident.cleanup,
+                },
+              ]}
+            />
             <dl>
               {[
                 ["URL", incident.url],

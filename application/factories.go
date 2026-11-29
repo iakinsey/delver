@@ -17,6 +17,7 @@ import (
 	"github.com/iakinsey/delver/config"
 	"github.com/iakinsey/delver/instrument"
 	"github.com/iakinsey/delver/queue"
+	"github.com/iakinsey/delver/repetition"
 	"github.com/iakinsey/delver/resource/bloom"
 	"github.com/iakinsey/delver/resource/maps"
 	"github.com/iakinsey/delver/resource/objectstore"
@@ -118,6 +119,11 @@ func CreateWorker(wc config.Worker, preparedApp *preparedApplication) {
 	if target, ok := w.(interface{ SetProtection(*protection.Policy) }); ok {
 		target.SetProtection(preparedApp.app.Config.HTTPClient.Protection)
 	}
+	if target, ok := w.(interface {
+		SetContentPolicy(bool, *repetition.Settings, ...string)
+	}); ok {
+		target.SetContentPolicy(preparedApp.app.Config.RetainTextContent, preparedApp.app.Config.RepeatedPages, preparedApp.app.Config.ContentBodyFields...)
+	}
 	if wc.Once {
 		store, ok := preparedApp.resources["source_progress"].(maps.Map)
 		if !ok {
@@ -133,12 +139,15 @@ func CreateWorker(wc config.Worker, preparedApp *preparedApplication) {
 	if target, ok := w.(worker.FlowAware); ok && preparedApp.flow != nil {
 		target.SetFlow(preparedApp.flow, *preparedApp.app.Config.Fetch)
 	}
-	if policy := preparedApp.app.Config.HTTPClient.Protection; policy != nil {
-		registryMutex.RLock()
-		aware := workerProtection[wc.Type] == ProtectionAware
-		registryMutex.RUnlock()
-		w = worker.Protect(w, policy, wc.Type == "jsonl_sink" || wc.Type == "transformer" || aware)
+	policy := preparedApp.app.Config.HTTPClient.Protection
+	registryMutex.RLock()
+	aware := workerProtection[wc.Type] == ProtectionAware
+	registryMutex.RUnlock()
+	settings := repetition.Default()
+	if preparedApp.app.Config.RepeatedPages != nil {
+		settings = *preparedApp.app.Config.RepeatedPages
 	}
+	w = worker.Protect(w, policy, wc.Type == "jsonl_sink" || wc.Type == "transformer" || aware, worker.ContentOptions{BodyFields: preparedApp.app.Config.ContentBodyFields, RetainTextContent: preparedApp.app.Config.RetainTextContent, Repeated: settings, CrawlID: preparedApp.app.Config.RuntimeCrawlID, RunID: preparedApp.app.Config.RuntimeRunID, PurgeDepth: preparedApp.app.Config.HTTPClient.RestrictedPurgeDepth})
 	m := GetWorkerManager(wc, preparedApp.resources, w)
 	if preparedApp.metrics != nil {
 		m.(worker.MetricAware).SetMetricSink(preparedApp.metrics)
@@ -254,6 +263,9 @@ func CreateResource(c config.Resource, preparedApp *preparedApplication) {
 
 	if target, ok := r.(interface{ SetProtection(*protection.Policy) }); ok {
 		target.SetProtection(preparedApp.app.Config.HTTPClient.Protection)
+	}
+	if target, ok := r.(interface{ SetContentPolicy(queue.ContentPolicy) }); ok {
+		target.SetContentPolicy(queue.ContentPolicy{Retain: preparedApp.app.Config.RetainTextContent, Repeated: contentSettings(preparedApp.app), BodyFields: preparedApp.app.Config.ContentBodyFields, CrawlID: preparedApp.app.Config.RuntimeCrawlID, RunID: preparedApp.app.Config.RuntimeRunID, PurgeDepth: preparedApp.app.Config.HTTPClient.RestrictedPurgeDepth})
 	}
 	preparedApp.resources[c.Name] = r
 }

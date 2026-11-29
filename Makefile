@@ -25,6 +25,7 @@ test-inventory:
 test: test-inventory
 	go test -count=1 ./...
 	npm --prefix web test
+	python3 -m unittest discover -s scripts -p 'test_*.py'
 test-race:
 	go test -race -count=1 ./...
 test-static:
@@ -56,7 +57,7 @@ test-storage-scale:
 test-elasticsearch:
 	@test -n "$(ES_URL)" || (echo 'ES_URL must identify an isolated test Elasticsearch instance'; exit 1)
 	DELVER_ES_URL="$(ES_URL)" go test -race ./gateway -run 'Test(LiveElasticsearch|LiveProtection|LiveCrawlLogDeletionIsolation|Delete)' -count=1 -v
-	DELVER_ES_URL="$(ES_URL)" go test -race ./application -run '^TestLive(WorkspaceLogDeletionOptions|ReportIndexedHistory|ProtectionElasticsearchOutageAndRetry)$$' -count=1 -v
+	DELVER_ES_URL="$(ES_URL)" go test -race ./application -run '^TestLive(WorkspaceLogDeletionOptions|ReportIndexedHistory|ProtectionElasticsearchOutageAndRetry|RetentionElasticsearch|ReassessmentCoversFailedIndexedURLAndTitle)$$' -count=1 -v
 test-tor:
 	@test -f "$(TOR_CONFIG)" || (echo 'TOR_CONFIG must identify a private crawl definition containing test seeds'; exit 1)
 	DELVER_TOR_LIVE=1 DELVER_TOR_CONFIG="$(TOR_CONFIG)" DELVER_TOR_PROXY="$(TOR_PROXY)" DELVER_VALIDATION_ROOT="$(VALIDATION_ROOT)/tor" go test ./application -run '^TestLiveTor$$' -count=1 -timeout=40m -v
@@ -87,3 +88,19 @@ test-protection-benchmark:
 test-efficiency-benchmark:
 	@test -n "$(BASELINE_TEST_BIN)" && test -n "$(CANDIDATE_TEST_BIN)" && test -n "$(EFFICIENCY_BENCHMARK)" || (echo 'BASELINE_TEST_BIN, CANDIDATE_TEST_BIN and EFFICIENCY_BENCHMARK are required'; exit 1)
 	python3 scripts/benchmark-efficiency.py --baseline "$(BASELINE_TEST_BIN)" --candidate "$(CANDIDATE_TEST_BIN)" --benchmark "$(EFFICIENCY_BENCHMARK)" --benchtime "$(or $(BENCHTIME),3s)" --cpu "$(or $(BENCH_CPU),0)" --procs "$(or $(BENCH_PROCS),1)" --output "$(VALIDATION_ROOT)/efficiency-benchmark"
+
+.PHONY: test-records-million
+test-records-million:
+	DELVER_RECORDS_MILLION=1 go test ./report -run '^TestSavedRecordsMillion$$' -count=1 -timeout=20m -v
+
+.PHONY: test-repeated-history
+test-repeated-history:
+	@test -f "$(REPEATED_PROFILES)" -a -f "$(REPEATED_GRAPH)" -a -f "$(REPEATED_TARGETS)" || (echo 'REPEATED_PROFILES, REPEATED_GRAPH and REPEATED_TARGETS must name stored fingerprint, graph and target-host fixtures'; exit 1)
+	mkdir -p "$(DISK_ROOT)/repeated-history"
+	TMPDIR="$(DISK_ROOT)/repeated-history" DELVER_REPEATED_STORED_REPLAY=1 DELVER_REPEATED_PROFILES="$(REPEATED_PROFILES)" DELVER_REPEATED_GRAPH="$(REPEATED_GRAPH)" DELVER_REPEATED_TARGETS="$(REPEATED_TARGETS)" DELVER_VALIDATION_ROOT="$(VALIDATION_ROOT)" go test ./frontier -run '^TestRepeatedStoredReplayFromProfiles$$' -count=1 -timeout=60m -v
+
+.PHONY: test-maintenance
+# Fast storage/protection regressions, selectable with the normal Go/Python runners.
+test-maintenance:
+	go test ./history ./protection ./recovery ./frontier ./application -run 'Context|Recovery|Compressed|Conversion|Reclamation|Storage|ProtectionReassessment|Maintenance' -count=1
+	python3 -m unittest discover -s scripts -p 'test_*.py'

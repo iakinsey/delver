@@ -19,13 +19,18 @@ var resourceProtection = map[string]string{}
 type ProtectionCapability interface{}
 type ProtectionConfigurationCleaner func(json.RawMessage, func(string) bool) (json.RawMessage, error)
 type ProtectionSupport struct {
-	Configuration ProtectionConfigurationCleaner
+	// ConcurrentCleanup declares that purge/verification safely overlap ordinary use.
+	ConcurrentCleanup bool
+	Configuration     ProtectionConfigurationCleaner
 }
 type ProtectionParticipant interface {
 	SetProtection(*protection.Policy)
 	PurgeMatching(context.Context, func(string) bool) error
 	VerifyNoMatches(context.Context, func(string) bool) error
 }
+
+var workerConcurrentCleanup = map[string]bool{}
+var resourceConcurrentCleanup = map[string]bool{}
 
 var workerProtectionCleaners = map[string]ProtectionConfigurationCleaner{}
 var resourceProtectionCleaners = map[string]ProtectionConfigurationCleaner{}
@@ -44,6 +49,14 @@ func declaredProtection(values []ProtectionCapability) (string, ProtectionConfig
 		}
 	}
 	return "", nil
+}
+func declaredConcurrentCleanup(values []ProtectionCapability) bool {
+	for _, v := range values {
+		if support, ok := v.(ProtectionSupport); ok {
+			return support.ConcurrentCleanup
+		}
+	}
+	return false
 }
 func checkProtectionParticipant(value interface{}, policy *protection.Policy, kind, name string) error {
 	if policy == nil {
@@ -73,12 +86,18 @@ func validateProtection(a config.Application) error {
 		switch w.Type {
 		case "http_fetcher", "fixed_seed_publisher", "rss_feed_publisher", "composite_extractor", "frontier_admission", "frontier_accumulator", "frontier_publisher", "frontier_cleanup", "jsonl_sink", "transformer":
 		default:
+			if workerProtection[w.Type] == ProtectionAware && !workerConcurrentCleanup[w.Type] {
+				return fmt.Errorf("worker %s must declare concurrent protection cleanup support", w.Type)
+			}
 			if workerProtection[w.Type] == "" {
 				return fmt.Errorf("worker %s does not declare workspace protection and purge support; migrate or update its registration", w.Type)
 			}
 		}
 	}
 	for _, r := range a.Resources {
+		if resourceProtection[r.Type] == ProtectionAware && !resourceConcurrentCleanup[r.Type] {
+			return fmt.Errorf("resource %s must declare concurrent protection cleanup support", r.Type)
+		}
 		switch r.Type {
 		case "frontier_store", "crawl_queue", "file_queue", "filesystem_object_store":
 		case "persistent_map":

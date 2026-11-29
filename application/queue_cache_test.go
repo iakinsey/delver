@@ -8,8 +8,8 @@ import (
 )
 
 func TestRequestQueueCacheCompilationAndPatch(t *testing.T) {
-	RegisterWorker("cache_fixture", func(json.RawMessage, map[string]interface{}) (worker.Worker, error) { return nil, nil })
-	defer RegisterWorker("cache_fixture", nil)
+	RegisterWorker("cache_fixture", func(json.RawMessage, map[string]interface{}) (worker.Worker, error) { return nil, nil }, ContentMetadataOnly)
+	defer RegisterWorker("cache_fixture", nil, ContentMetadataOnly)
 	for _, budget := range []int{0, 16, 64, 1024, 15, 1025} {
 		d := DefaultCrawlDefinition()
 		d.Seeds = []string{"http://fixture.invalid/"}

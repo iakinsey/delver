@@ -359,7 +359,7 @@ func TestFrontierDiagnosisPipeline(t *testing.T) {
 					return nil, err
 				}
 				return actual, nil
-			})
+			}, ContentMetadataOnly)
 			for kind, original := range originalWorkers {
 				kind, original := kind, original
 				RegisterWorkerWithRuntime(kind, func(ctx context.Context, raw json.RawMessage, resources map[string]interface{}, deps RuntimeDependencies) (worker.Worker, error) {
@@ -381,12 +381,12 @@ func TestFrontierDiagnosisPipeline(t *testing.T) {
 						return nil, err
 					}
 					return &diagnosisWorker{Worker: w, times: times, caller: caller}, nil
-				})
+				}, ContentMetadataOnly)
 			}
 			defer func() {
-				RegisterResourceWithRuntime("frontier_store", originalResource)
+				RegisterResourceWithRuntime("frontier_store", originalResource, ContentMetadataOnly)
 				for kind, original := range originalWorkers {
-					RegisterWorkerWithRuntime(kind, original)
+					RegisterWorkerWithRuntime(kind, original, ContentMetadataOnly)
 				}
 			}()
 			ctx, cancel := context.WithCancel(context.Background())

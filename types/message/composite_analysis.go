@@ -7,9 +7,20 @@ import (
 
 type CompositeAnalysis struct {
 	FetcherResponse
+	AnalysisEvidence *AnalysisEvidence `json:"analysis_evidence,omitempty"`
 
 	ExtractorErrors map[string]string      `json:"extractor_errors,omitempty"`
 	Features        map[string]interface{} `json:"features"`
+}
+
+// AnalysisEvidence contains bounded derived observations, never page text or
+// plaintext n-grams. Subsystem payloads own their compatibility versions.
+type AnalysisEvidence struct {
+	BodyOutputs []string        `json:"body_outputs,omitempty"`
+	Version     int             `json:"version"`
+	DeliveryID  string          `json:"delivery_id"`
+	Repeated    json.RawMessage `json:"repeated"`
+	Protection  json.RawMessage `json:"protection"`
 }
 
 func (s *CompositeAnalysis) Has(key string) bool {

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"github.com/iakinsey/delver/history"
 	"github.com/iakinsey/delver/protection"
 	"reflect"
 	"sync"
@@ -181,7 +182,22 @@ func (s *workerManager) Start() {
 			if discard, ok := s.worker.(interface {
 				DiscardDelivery(types.Message, []types.Message)
 			}); ok {
-				discard.DiscardDelivery(message, outputs)
+				discardOutputs := outputs
+				canDiscard := true
+				if len(discardOutputs) == 0 && err != nil {
+					if staged, ok := s.inbox.(queue.OutputStore); ok {
+						retained, found, e := staged.LoadOutputs(message)
+						if e != nil {
+							canDiscard = false
+							log.Error(e)
+						} else if found {
+							discardOutputs = retained
+						}
+					}
+				}
+				if canDiscard {
+					discard.DiscardDelivery(message, discardOutputs)
+				}
 			}
 		case <-s.terminate:
 			s.metrics.IncrCounter([]string{s.workerName, "terminated"}, 1)
@@ -365,4 +381,20 @@ func (s *workerManager) VerifyNoMatches(ctx context.Context, match func(string) 
 		return v.VerifyNoMatches(ctx, match)
 	}
 	return nil
+}
+
+func (s *workerManager) ConvertHistory(ctx context.Context, options history.Options, progress func(int64)) error {
+	if c, ok := s.worker.(interface {
+		ConvertHistory(context.Context, history.Options, func(int64)) error
+	}); ok {
+		return c.ConvertHistory(ctx, options, progress)
+	}
+	return fmt.Errorf("worker does not support history conversion")
+}
+
+func (s *workerManager) RefreshHistory() error {
+	if h, ok := s.worker.(interface{ RefreshHistory() error }); ok {
+		return h.RefreshHistory()
+	}
+	return fmt.Errorf("worker does not support refreshing results")
 }

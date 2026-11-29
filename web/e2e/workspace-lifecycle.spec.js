@@ -128,6 +128,10 @@ test("saving a draft leaves a live run unchanged and applying retains its state"
     expect(
       (await api(request, "detail", { crawl_id: record.id })).runs,
     ).toHaveLength(1);
+    await page
+      .getByRole("navigation", { name: "Crawl views" })
+      .getByRole("button", { name: "Logs", exact: true })
+      .click();
     const recent = page.getByRole("table").filter({
       has: page.getByRole("columnheader", {
         name: "Title or error",
@@ -138,10 +142,16 @@ test("saving a draft leaves a live run unchanged and applying retains its state"
     await expect(recent).toContainText("Workspace site");
     const retained = await api(request, "detail", { crawl_id: record.id });
     expect(retained.runs[0].id).toBe(original.runs[0].id);
+    await page
+      .getByRole("navigation", { name: "Crawl views" })
+      .getByRole("button", { name: "Crawl", exact: true })
+      .click();
     await page.getByRole("button", { name: "View", exact: true }).click();
-    await expect(page.getByText("Run:", { exact: false })).toBeVisible();
+    await expect(page.getByLabel("Run", { exact: true })).toHaveValue(
+      original.runs[0].id,
+    );
     await expect(recent).toContainText("Workspace site");
-    await page.getByRole("button", { name: "Latest", exact: true }).click();
+    await page.getByLabel("Run", { exact: true }).selectOption("");
     await expect(recent).toContainText("Workspace site");
   } finally {
     await cleanup(request, record);

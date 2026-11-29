@@ -52,8 +52,8 @@ func TestWorkspaceDurableRetryCompletesOnceWithoutInlineMultiplication(t *testin
 	require.Equal(t, "stopped", runtimeState(final))
 }
 func TestExpertFetchPatchPreservesOpaqueNumbersAndUpdatesRetryPolicy(t *testing.T) {
-	RegisterWorker("fixture_opaque", func(json.RawMessage, map[string]interface{}) (worker.Worker, error) { return nil, nil })
-	defer RegisterWorker("fixture_opaque", nil)
+	RegisterWorker("fixture_opaque", func(json.RawMessage, map[string]interface{}) (worker.Worker, error) { return nil, nil }, ContentMetadataOnly)
+	defer RegisterWorker("fixture_opaque", nil, ContentMetadataOnly)
 	for _, mode := range []string{"fixed", "adaptive"} {
 		t.Run(mode, func(t *testing.T) {
 			d := DefaultCrawlDefinition()

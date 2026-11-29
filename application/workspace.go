@@ -65,6 +65,8 @@ type crawlSlot struct {
 	clockRunning bool
 }
 type Workspace struct {
+	protectionCleanup  protectionCleanupControl
+	storageAudits      map[string]*storageAudit
 	repeatedJobs       map[string]context.CancelFunc
 	protectionPreviews map[string]protectionPreview
 	protection         *protection.Policy
@@ -108,6 +110,10 @@ func NewWorkspace(parent context.Context, options Options) (*Workspace, error) {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	w := &Workspace{settings: WorkspaceSettings{Revision: 1, Execution: flow.DefaultExecutionLimits()}, ctx: ctx, cancel: cancel, options: options, root: root, records: map[string]*CrawlRecord{}, slots: map[string]*crawlSlot{}, lock: lock, gate: util.NewOriginGate(), done: make(chan struct{})}
+	if err = os.RemoveAll(filepath.Join(root, "text-analysis-scratch")); err != nil {
+		w.CloseWithoutMonitor()
+		return nil, err
+	}
 	w.protection, err = protection.Open(filepath.Join(root, "protection.sqlite"))
 	if err != nil {
 		w.CloseWithoutMonitor()
@@ -288,7 +294,7 @@ func (w *Workspace) saveLocked() (err error) {
 			w.dirty = false
 		}
 	}()
-	b, err := json.MarshalIndent(workspaceRegistry{Version: 2, Settings: w.settings, Crawls: w.records}, "", "  ")
+	b, err := json.MarshalIndent(workspaceRegistry{Version: 3, Settings: w.settings, Crawls: w.records}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -492,6 +498,7 @@ func (w *Workspace) snapshot(id string) (interface{}, error) {
 		return nil, errs.NewRequestError("crawl not found")
 	}
 	value := publicRecord(r).(map[string]interface{})
+	value["cleanup"] = w.protection.CleanupStatus()
 	if w.persistenceError != "" {
 		value["persistence_error"] = w.persistenceError
 	}
@@ -549,6 +556,9 @@ func (w *Workspace) HandleCrawls(ctx context.Context, action string, raw json.Ra
 	}
 	if action == "patch_repeated_pages" {
 		return patchRepeatedPages(raw)
+	}
+	if action == "patch_storage" {
+		return patchStorage(raw)
 	}
 	if action == "patch_queue_cache" {
 		return patchQueueCache(raw)
@@ -643,13 +653,22 @@ func (w *Workspace) HandleCrawls(ctx context.Context, action string, raw json.Ra
 		}
 		return nil, errs.NewRequestError("crawl ID required")
 	}
+	if action == "storage_status" {
+		return w.storageStatus(ctx, r, slot, req.RunID)
+	}
+	if isMaintenance(action) || action == "maintenance_cancel" {
+		return w.handleMaintenance(ctx, r, slot, action, raw)
+	}
 	if strings.HasPrefix(action, "repeated_") {
 		return w.handleRepeated(ctx, r, slot, action, raw)
 	}
 	if action == "trap_decisions" || action == "trap_restore" {
 		return w.handleTraps(ctx, r, slot, action, raw)
 	}
-	if action == "report" || action == "hosts" || action == "host_graph" || strings.HasPrefix(action, "atlas_") {
+	if action == "records" {
+		return w.handleRecords(ctx, r, slot, raw)
+	}
+	if action == "host_report" || action == "report" || action == "hosts" || action == "host_graph" || strings.HasPrefix(action, "atlas_") {
 		return w.handleReport(ctx, r, slot, action, raw)
 	}
 	if action == "delete" {
@@ -756,6 +775,7 @@ func (w *Workspace) HandleCrawls(ctx context.Context, action string, raw json.Ra
 				return nil, err
 			}
 			a.Config.HTTPClient.Protection = w.protection
+			d.RetainTextContent = a.Config.RetainTextContent
 			if err := Validate(relocatePipeline(a, filepath.Join(w.root, "preview"))); err != nil {
 				return nil, err
 			}

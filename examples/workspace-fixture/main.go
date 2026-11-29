@@ -424,6 +424,9 @@ func main() {
 	mux.HandleFunc("/fixture/repeated-history", repeatedHistoryFixture(root, workspace))
 	mux.HandleFunc("/fixture/atlas-seed", atlasFixture(root, workspace))
 	mux.HandleFunc("/fixture/protection-fault", protectionFault(root, workspace))
+	mux.HandleFunc("/fixture/cleanup", cleanupGateHandler)
+	mux.HandleFunc("/fixture/cleanup-backup", cleanupBackupFixture(root))
+	mux.HandleFunc("/fixture/protection-history", protectionHistoryFixture(root, workspace))
 	mux.HandleFunc("/fixture/info", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{"source": source.URL, "tls_source": tlsSource.URL, "https_proxy": tlsProxy.URL, "socks": "socks5://operator:browser-proxy-secret@" + socks.Addr().String(), "proxy": proxy.URL, "proxy_username": "operator", "proxy_password": "browser-proxy-secret"})
 	})

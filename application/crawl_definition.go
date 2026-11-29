@@ -5,6 +5,7 @@ import (
 	"github.com/iakinsey/delver/config"
 	"github.com/iakinsey/delver/flow"
 	"github.com/iakinsey/delver/frontier"
+	"github.com/iakinsey/delver/history"
 	"github.com/iakinsey/delver/repetition"
 	"github.com/iakinsey/delver/trap"
 	"github.com/iakinsey/delver/types/errs"
@@ -25,6 +26,9 @@ type ProxySettings struct {
 	URL  string `json:"url"`
 }
 type CrawlDefinition struct {
+	RetainTextContent    bool                 `json:"retain_text_content"`
+	History              history.Options      `json:"history"`
+	Reclamation          frontier.Reclamation `json:"reclamation"`
 	RepeatedPages        *repetition.Settings `json:"repeated_pages,omitempty"`
 	RequestQueueCacheMB  int                  `json:"request_queue_cache_mb,omitempty"`
 	Traps                *trap.Settings       `json:"traps,omitempty"`
@@ -53,7 +57,7 @@ func DefaultCrawlDefinition() CrawlDefinition {
 	p := flow.Default()
 	traps := trap.Default()
 	repeated := repetition.Default()
-	return CrawlDefinition{RepeatedPages: &repeated, RequestQueueCacheMB: 64, Traps: &traps, Fetch: &p, Network: DefaultNetworkSettings(), Name: "Untitled crawl", Seeds: []string{}, Feeds: []string{}, Scope: "same_domain", Strategy: "host_diverse", MaxDepth: 10, MaxHops: 3, RequestDelay: "100ms", Concurrency: 2, Revisit: "24h", Retention: frontier.DefaultRetention()}
+	return CrawlDefinition{Reclamation: frontier.DefaultReclamation(), RepeatedPages: &repeated, RequestQueueCacheMB: 64, Traps: &traps, Fetch: &p, Network: DefaultNetworkSettings(), Name: "Untitled crawl", Seeds: []string{}, Feeds: []string{}, Scope: "same_domain", Strategy: "host_diverse", MaxDepth: 10, MaxHops: 3, RequestDelay: "100ms", Concurrency: 2, Revisit: "24h", Retention: frontier.DefaultRetention()}
 }
 func decodeDefinition(raw json.RawMessage) (CrawlDefinition, error) {
 	d := DefaultCrawlDefinition()
@@ -141,6 +145,8 @@ func compileCrawl(root, runID string, d CrawlDefinition, allowEmpty bool) (confi
 		return a, err
 	}
 	c.Fetch = &policy
+	c.RetainTextContent = d.RetainTextContent
+	c.RepeatedPages = d.RepeatedPages
 	c.API.Enabled = false
 	c.Streamer.Enabled = false
 	c.Metrics.Enabled = false
@@ -203,7 +209,10 @@ func compileCrawl(root, runID string, d CrawlDefinition, allowEmpty bool) (confi
 	}
 	resource("objects", "filesystem_object_store", map[string]string{"path": filepath.Join(root, "objects")})
 	resource("source_progress", "persistent_map", map[string]string{"path": filepath.Join(root, "source_progress")})
-	fp := frontier.StoreParams{RepeatedPages: d.RepeatedPages, Traps: d.Traps, OriginDelay: frontier.Lifetime(delay), Retry: &frontier.RetryPolicy{Share: policy.RetryShare, Limit: c.HTTPClient.MaxRetries, Base: flow.Duration(c.HTTPClient.RetryDelay), Maximum: flow.Duration(c.HTTPClient.RetryMaxDelay), FailureThreshold: policy.FailureThreshold, HostCooldown: policy.HostCooldown, HostCooldownMax: policy.HostCooldownMax, ProbeInterval: policy.RecoveryProbeInterval}, Path: filepath.Join(root, "frontier"), Retention: d.Retention, MaxDispatches: d.Termination.MaxRequests, CacheBudgetMB: 64}
+	if e := d.Reclamation.Resolve(); e != nil {
+		return config.Application{}, errs.NewRequestError(e.Error())
+	}
+	fp := frontier.StoreParams{Reclamation: d.Reclamation, RepeatedPages: d.RepeatedPages, Traps: d.Traps, OriginDelay: frontier.Lifetime(delay), Retry: &frontier.RetryPolicy{Share: policy.RetryShare, Limit: c.HTTPClient.MaxRetries, Base: flow.Duration(c.HTTPClient.RetryDelay), Maximum: flow.Duration(c.HTTPClient.RetryMaxDelay), FailureThreshold: policy.FailureThreshold, HostCooldown: policy.HostCooldown, HostCooldownMax: policy.HostCooldownMax, ProbeInterval: policy.RecoveryProbeInterval}, Path: filepath.Join(root, "frontier"), Retention: d.Retention, MaxDispatches: d.Termination.MaxRequests, CacheBudgetMB: 64}
 	if !d.Termination.WhenDrained {
 		fp.RevisitAfter = frontier.Lifetime(revisit)
 	}
@@ -226,9 +235,16 @@ func compileCrawl(root, runID string, d CrawlDefinition, allowEmpty bool) (confi
 	}
 	worker("extract", "composite_extractor", "fetched", "analyzed", map[string]interface{}{"object_store": "objects", "transformer_queue": "results", "enabled": enabledExtractors}, false, 0, false)
 	worker("discover", "frontier_accumulator", "analyzed", "", map[string]interface{}{"frontier_store": "frontier", "scope": d.Scope, "allowed_host_suffixes": c.HTTPClient.AllowedHostSuffixes, "max_depth": d.MaxDepth, "max_hops": d.MaxHops, "allow_pattern": d.AllowPattern, "deny_pattern": d.DenyPattern}, false, 0, false)
-	worker("save", "jsonl_sink", "results", "", map[string]string{"path": filepath.Join(root, "results.jsonl")}, false, 0, false)
+	if err := d.History.Resolve(); err != nil {
+		return config.Application{}, errs.NewRequestError(err.Error())
+	}
+	worker("save", "jsonl_sink", "results", "", map[string]interface{}{"path": filepath.Join(root, "results.jsonl"), "history": d.History}, false, 0, false)
 	worker("publish", "frontier_publisher", "", "", map[string]interface{}{"frontier_store": "frontier", "output_queue": "requests", "strategy": d.Strategy}, true, 100*time.Millisecond, false)
-	worker("cleanup", "frontier_cleanup", "", "", map[string]string{"frontier_store": "frontier"}, true, time.Duration(d.Retention.CleanupInterval), false)
+	gc := d.Reclamation
+	if err := gc.Resolve(); err != nil {
+		return config.Application{}, errs.NewRequestError(err.Error())
+	}
+	worker("cleanup", "frontier_cleanup", "", "", map[string]string{"frontier_store": "frontier"}, true, min(time.Duration(d.Retention.CleanupInterval), time.Duration(gc.Interval)), false)
 	a, err = prepareApplication(a)
 	if err != nil {
 		return a, errs.NewRequestError(err.Error())

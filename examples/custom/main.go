@@ -38,8 +38,8 @@ func (s *countedPassThrough) OnMessage(msg types.Message) (interface{}, error) {
 func (s *countedPassThrough) OnComplete() {}
 
 func main() {
-	extractors.Register("word_count", []string{"text"}, func() extractors.Extractor { return wordCount{} })
-	application.RegisterResource("metadata_map", func(json.RawMessage) (interface{}, error) { return &sync.Map{}, nil })
+	extractors.Register("word_count", []string{"text"}, func() extractors.Extractor { return wordCount{} }, extractors.ContentMetadataOnly)
+	application.RegisterResource("metadata_map", func(json.RawMessage) (interface{}, error) { return &sync.Map{}, nil }, application.ContentMetadataOnly)
 	application.RegisterWorker("counted_passthrough", func(raw json.RawMessage, resources map[string]interface{}) (worker.Worker, error) {
 		var params struct {
 			Metadata string `json:"metadata"`
@@ -52,7 +52,7 @@ func main() {
 			return nil, fmt.Errorf("metadata must reference metadata_map")
 		}
 		return &countedPassThrough{counts: counts}, nil
-	})
+	}, application.ContentMetadataOnly)
 	if len(os.Args) != 2 {
 		fmt.Fprintln(os.Stderr, "usage: custom CONFIG.json")
 		os.Exit(2)

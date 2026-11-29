@@ -34,6 +34,13 @@ func (p *Policy) loadStorage() error {
 		}
 		p.persistedRows[kind+":"+id] = raw
 		switch kind {
+		case "rule_schema":
+			var version int
+			if e = json.Unmarshal([]byte(raw), &version); e != nil || version != 2 {
+				rows.Close()
+				return fmt.Errorf("unsupported protection rule schema")
+			}
+			p.state.RulesVersion = version
 		case "settings":
 			found = true
 			var settings struct {
@@ -57,6 +64,13 @@ func (p *Policy) loadStorage() error {
 			l.Entries = []Entry{}
 			p.state.Lists = append(p.state.Lists, l)
 			p.listVersions[id] = l.Version
+		case "recovery_copy":
+			var c RecoveryCopy
+			if e = json.Unmarshal([]byte(raw), &c); e != nil {
+				rows.Close()
+				return e
+			}
+			p.state.RecoveryCopies = append(p.state.RecoveryCopies, c)
 		case "incident":
 			var i Incident
 			if e = json.Unmarshal([]byte(raw), &i); e != nil {
@@ -132,6 +146,9 @@ func (p *Policy) loadStorage() error {
 	return rows.Err()
 }
 func (p *Policy) persistLocked() (result error) {
+	if p.db == nil {
+		return fmt.Errorf("assessment snapshot is read-only")
+	}
 	defer func() {
 		p.storeError = result
 		if result != nil {
@@ -185,8 +202,18 @@ func (p *Policy) persistLocked() (result error) {
 		InspectionMiB int    `json:"inspection_memory_mib"`
 		Rules         []Rule `json:"rules"`
 	}{p.state.Revision, p.state.InspectionMiB, p.state.Rules}
+	if p.state.RulesVersion >= 2 {
+		if e = put("rule_schema", "workspace", 2); e != nil {
+			return e
+		}
+	}
 	if e = put("settings", "workspace", settings); e != nil {
 		return e
+	}
+	for _, copy := range p.state.RecoveryCopies {
+		if e = put("recovery_copy", copy.ID, copy); e != nil {
+			return e
+		}
 	}
 	for _, list := range p.state.Lists {
 		metadata := list

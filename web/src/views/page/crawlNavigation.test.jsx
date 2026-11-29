@@ -6,7 +6,7 @@ import { createMemoryHistory } from "history";
 import CrawlNavigation from "./crawlNavigation";
 
 describe("Crawl navigation", () => {
-  for (const active of ["Crawl", "Reports", "Graph"])
+  for (const active of ["Crawl", "Search", "Network", "Logs"])
     it(`shares navigation from ${active} and preserves historical reports`, () => {
       cleanup();
       const history = createMemoryHistory({
@@ -19,25 +19,30 @@ describe("Crawl navigation", () => {
       );
       expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual([
         "Crawl",
-        "Reports",
-        "Graph",
+        "Search",
+        "Network",
+        "Logs",
       ]);
       expect(
         screen
           .getByRole("button", { name: active })
           .getAttribute("aria-current"),
       ).toBe("page");
-      fireEvent.click(screen.getByRole("button", { name: "Reports" }));
+      fireEvent.click(screen.getByRole("button", { name: "Search" }));
       expect(history.location.pathname + history.location.search).toBe(
-        "/crawls/crawl-id/report?run_id=run-id",
+        "/crawls/crawl-id/search?run_id=run-id",
       );
-      fireEvent.click(screen.getByRole("button", { name: "Graph" }));
+      fireEvent.click(screen.getByRole("button", { name: "Network" }));
       expect(history.location.pathname + history.location.search).toBe(
         "/crawls/crawl-id/network?run_id=run-id",
       );
+      fireEvent.click(screen.getByRole("button", { name: "Logs" }));
+      expect(history.location.pathname + history.location.search).toBe(
+        "/crawls/crawl-id/logs?run_id=run-id",
+      );
       fireEvent.click(screen.getByRole("button", { name: "Crawl" }));
       expect(history.location.pathname + history.location.search).toBe(
-        "/crawls/crawl-id",
+        "/crawls/crawl-id?run_id=run-id",
       );
     });
 });

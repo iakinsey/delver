@@ -267,21 +267,32 @@ func (s *Store) GenerateFilteredAtlas(ctx context.Context, target, id string, o 
 	info.Edges = len(edges)
 	info.Clusters = k
 	temp := target + "." + id + ".tmp"
-	defer os.Remove(temp)
+	defer func() {
+		for _, suffix := range []string{"", "-journal", "-wal", "-shm"} {
+			_ = os.Remove(temp + suffix)
+		}
+	}()
 	db, err := sql.Open("sqlite3", "file:"+temp+"?_journal_mode=DELETE&_synchronous=FULL")
 	if err != nil {
 		return
 	}
 	defer db.Close()
-	_, err = db.ExecContext(ctx, `CREATE TABLE meta(value TEXT); CREATE TABLE nodes(id INTEGER PRIMARY KEY,name TEXT,known INTEGER,visited INTEGER,rank REAL,community INTEGER,x REAL,y REAL,incoming INTEGER,outgoing INTEGER,bridges INTEGER); CREATE TABLE edges(source INTEGER,target INTEGER,PRIMARY KEY(source,target)); CREATE INDEX incoming_edges ON edges(target,source); CREATE VIRTUAL TABLE spatial USING rtree(id,minx,maxx,miny,maxy);`)
+	// Conn.Close joins an automatic context-cancellation rollback. DB.Close
+	// alone can return while that rollback still owns its SQLite journal.
+	conn, err := db.Conn(ctx)
 	if err != nil {
 		return
 	}
-	wt, err := db.BeginTx(ctx, nil)
+	defer conn.Close()
+	wt, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return
 	}
 	defer wt.Rollback()
+	_, err = wt.ExecContext(ctx, `CREATE TABLE meta(value TEXT); CREATE TABLE nodes(id INTEGER PRIMARY KEY,name TEXT,known INTEGER,visited INTEGER,rank REAL,community INTEGER,x REAL,y REAL,incoming INTEGER,outgoing INTEGER,bridges INTEGER); CREATE TABLE edges(source INTEGER,target INTEGER,PRIMARY KEY(source,target)); CREATE INDEX incoming_edges ON edges(target,source); CREATE VIRTUAL TABLE spatial USING rtree(id,minx,maxx,miny,maxy);`)
+	if err != nil {
+		return
+	}
 	insert, err := wt.PrepareContext(ctx, "INSERT INTO nodes VALUES(?,?,?,?,?,?,?,?,?,?,?)")
 	if err != nil {
 		return
@@ -331,13 +342,16 @@ func (s *Store) GenerateFilteredAtlas(ctx context.Context, target, id string, o 
 	if _, err = wt.ExecContext(ctx, "INSERT INTO meta VALUES(?)", string(meta)); err != nil {
 		return
 	}
+	if err = buildAtlasRasterTx(ctx, wt, info, progress); err != nil {
+		return
+	}
 	if err = wt.Commit(); err != nil {
 		return
 	}
-	if err = buildAtlasRaster(ctx, db, info, progress); err != nil {
+	if err = os.Chmod(temp, 0600); err != nil {
 		return
 	}
-	if err = os.Chmod(temp, 0600); err != nil {
+	if err = conn.Close(); err != nil {
 		return
 	}
 	if err = db.Close(); err != nil {

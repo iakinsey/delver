@@ -51,8 +51,8 @@ func TestShutdownJoinsPressureSamplerBeforeClosingStorage(t *testing.T) {
 		}
 		store = &blockedSamplerStore{Store: s, entered: make(chan struct{}), release: make(chan struct{}), closed: make(chan struct{})}
 		return store, nil
-	})
-	defer RegisterResourceWithRuntime("fixture_blocked_sampler", nil)
+	}, ContentMetadataOnly)
+	defer RegisterResourceWithRuntime("fixture_blocked_sampler", nil, ContentMetadataOnly)
 	// Pass the instance through a channel so test reads never race construction.
 	ready := make(chan *blockedSamplerStore, 1)
 	original := resourceFactories["fixture_blocked_sampler"]
@@ -62,7 +62,7 @@ func TestShutdownJoinsPressureSamplerBeforeClosingStorage(t *testing.T) {
 			ready <- v.(*blockedSamplerStore)
 		}
 		return v, e
-	})
+	}, ContentMetadataOnly)
 	for i, r := range app.Resources {
 		if r.Type == "frontier_store" {
 			app.Resources[i].Type = "fixture_blocked_sampler"

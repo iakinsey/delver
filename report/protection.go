@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"github.com/iakinsey/delver/protection"
 	"github.com/iakinsey/delver/site"
@@ -139,6 +140,9 @@ func (s *Store) IncomingSites(ctx context.Context, root string, depth int) ([]Si
 	return out, revision, partial, e
 }
 func (s *Store) PurgeSite(ctx context.Context, key string) error {
+	if err := s.purgeContentRetention(ctx, func(raw string) bool { return site.Key(raw) == key }); err != nil {
+		return err
+	}
 	if err := s.purgeRepeated(ctx, func(raw string) bool { return site.Key(raw) == key }); err != nil {
 		return err
 	}
@@ -162,6 +166,9 @@ func (s *Store) PurgeSite(ctx context.Context, key string) error {
 }
 
 func (s *Store) PurgeMatchingHosts(ctx context.Context, match func(string) bool) error {
+	if err := s.purgeRecords(ctx, func(raw string) bool { u, e := url.Parse(raw); return e == nil && match(u.Hostname()) }); err != nil {
+		return err
+	}
 	if err := s.purgeRepeated(ctx, func(raw string) bool { u, err := url.Parse(raw); return err == nil && match(u.Hostname()) }); err != nil {
 		return err
 	}
@@ -223,6 +230,9 @@ func (s *Store) PurgeMatchingHosts(ctx context.Context, match func(string) bool)
 	}
 }
 func (s *Store) PurgeURL(ctx context.Context, raw string) error {
+	if err := s.purgeRecords(ctx, func(uri string) bool { return uri == raw }); err != nil {
+		return err
+	}
 	if err := s.purgeRepeated(ctx, func(uri string) bool { return uri == raw }); err != nil {
 		return err
 	}
@@ -339,6 +349,38 @@ func (s *Store) MatchingCounts(ctx context.Context, entries []protection.Entry) 
 // truncation removes accessible old frames; this is not forensic device erasure.
 func (s *Store) VerifyPurged(ctx context.Context, entries []protection.Entry, sites []protection.Target) error {
 	matcher := protection.NewMatcher(entries, sites)
+	rows, err := s.db.QueryContext(ctx, "SELECT payload FROM saved_records")
+	if err != nil {
+		return err
+	}
+	var scanned int64
+	for rows.Next() {
+		scanned++
+		if scanned%128 == 0 {
+			protection.CleanupScanned(ctx, 128)
+		}
+		var payload string
+		var r SavedRecord
+		if err = rows.Scan(&payload); err != nil {
+			rows.Close()
+			return err
+		}
+		if err = json.Unmarshal([]byte(payload), &r); err != nil {
+			rows.Close()
+			return err
+		}
+		if matcher.Matches(r.URI) || r.Redirect != "" && matcher.Matches(r.Redirect) {
+			rows.Close()
+			return fmt.Errorf("matching saved record remains")
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	protection.CleanupScanned(ctx, scanned%128)
+	if err != nil {
+		return err
+	}
+
 	var after int64
 	for {
 		rows, e := s.db.QueryContext(ctx, `SELECT id,name FROM hosts WHERE id>? ORDER BY id LIMIT 256`, after)
@@ -406,6 +448,13 @@ func (s *Store) VerifyPurged(ctx context.Context, entries []protection.Entry, si
 		if e != nil {
 			return e
 		}
+	}
+	// Merge FTS tombstones before declaring physical cleanup complete.
+	if err := s.batch(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "INSERT INTO records_text(records_text) VALUES('optimize')")
+		return err
+	}); err != nil {
+		return err
 	}
 	s.write.Lock()
 	defer s.write.Unlock()

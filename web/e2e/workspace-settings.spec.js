@@ -281,7 +281,7 @@ test("combined adaptive proxy workflow recovers in the same run and survives app
   page,
   request,
 }) => {
-  test.setTimeout(90000);
+  test.setTimeout(240000);
   const token = crypto.randomUUID(),
     agent = `Combined/${token}`,
     info = await (await request.get(fixture.url + "/fixture/info")).json();
@@ -441,15 +441,27 @@ test("combined adaptive proxy workflow recovers in the same run and survives app
     expect((await api(request, "detail", { crawl_id: a })).runs.at(-1).id).toBe(
       first,
     );
-    const events = await (
-      await request.get(
-        fixture.url +
-          "/fixture/request-events?user_agent=" +
-          encodeURIComponent(agent),
+    let events;
+    // Recovery can first dispatch any of the 300 queued seeds. An increased
+    // attempt counter does not mean these particular destinations completed.
+    await expect
+      .poll(
+        async () => {
+          events = await (
+            await request.get(
+              fixture.url +
+                "/fixture/request-events?user_agent=" +
+                encodeURIComponent(agent),
+            )
+          ).json();
+          return (
+            events.some((row) => row.path === "/site") &&
+            events.some((row) => row.path === "/feed")
+          );
+        },
+        { timeout: 180000 },
       )
-    ).json();
-    expect(events.some((row) => row.path === "/site")).toBe(true);
-    expect(events.some((row) => row.path === "/feed")).toBe(true);
+      .toBe(true);
     expect(events.some((row) => row.path === "/robots.txt")).toBe(false);
     // An independent fixed crawl drains while the adaptive crawl is paused/resumed.
     await page.getByRole("link", { name: "Delver", exact: true }).click();

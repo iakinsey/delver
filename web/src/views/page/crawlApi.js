@@ -1,6 +1,6 @@
 import { request } from "../../util";
-export const crawlAPI = (action, data = {}) =>
-  apiRequest(`crawls/${action}`, data);
+export const crawlAPI = (action, data = {}, options = {}) =>
+  apiRequest(`crawls/${action}`, data, options);
 export const workspaceAPI = (action, data = {}) =>
   apiRequest(`workspace/${action}`, data);
 export async function apiRequest(path, data = {}, options = {}) {

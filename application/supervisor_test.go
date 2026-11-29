@@ -114,8 +114,8 @@ func TestDecodeRejectsTrailingAndOversizedInput(t *testing.T) {
 	}
 }
 func TestCustomParametersKeepTheirOwnDurationSemantics(t *testing.T) {
-	RegisterResource("arbitrary_fixture", func(json.RawMessage) (interface{}, error) { return struct{}{}, nil })
-	defer RegisterResource("arbitrary_fixture", nil)
+	RegisterResource("arbitrary_fixture", func(json.RawMessage) (interface{}, error) { return struct{}{}, nil }, ContentMetadataOnly)
+	defer RegisterResource("arbitrary_fixture", nil, ContentMetadataOnly)
 	app, err := DecodeBytes([]byte(`{"resources":[{"name":"custom","type":"arbitrary_fixture","parameters":{"interval":"custom expression","timeout":"library-specific"}}]}`))
 	require.NoError(t, err)
 	require.Contains(t, string(app.Resources[0].Parameters), "custom expression")

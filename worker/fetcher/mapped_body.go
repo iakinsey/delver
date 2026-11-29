@@ -97,6 +97,11 @@ func (s *httpFetcher) readMappedProtected(ctx context.Context, original, effecti
 		}
 		if readErr != nil {
 			if readErr == io.EOF && body.used == len(body.data) {
+				if inspector != nil {
+					if err = inspector.Finish(); err != nil {
+						return nil, err
+					}
+				}
 				return body, nil
 			}
 			if readErr == io.EOF {
@@ -120,6 +125,11 @@ func (s *httpFetcher) readMappedProtected(ctx context.Context, original, effecti
 			return nil, errors.New("response content length mismatch")
 		}
 		if readErr == io.EOF {
+			if inspector != nil {
+				if err = inspector.Finish(); err != nil {
+					return nil, err
+				}
+			}
 			return body, nil
 		}
 		if readErr != nil {

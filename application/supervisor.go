@@ -17,6 +17,7 @@ import (
 )
 
 type Operation struct {
+	Maintenance     *MaintenanceProgress      `json:"maintenance,omitempty"`
 	Progress        map[string]int64          `json:"progress,omitempty"`
 	CancelRequested bool                      `json:"cancel_requested,omitempty"`
 	Input           json.RawMessage           `json:"input,omitempty"`

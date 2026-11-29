@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -71,7 +72,7 @@ func NewServerWithOperations(conf config.APIConfig, operations Operations) (*htt
 		if multi, ok := operations.(interface {
 			HandleCrawls(context.Context, string, json.RawMessage) (interface{}, error)
 		}); ok {
-			for _, name := range []string{"repeated_families", "repeated_members", "repeated_override", "repeated_analyze", "repeated_cancel", "patch_repeated_pages", "patch_queue_cache", "trap_decisions", "trap_restore", "atlas_members", "atlas_tile", "atlas_pick", "atlas_generate", "atlas_cancel", "atlas_status", "atlas_view", "atlas_host", "atlas_search", "report", "hosts", "host_graph", "defaults", "patch_fetch", "preview", "results", "list", "create", "detail", "validate", "draft", "activate", "start_run", "continue_run", "duplicate", "delete", "archive", "restore", "command", "status", "operations", "failed", "log", "pipeline"} {
+			for _, name := range []string{"storage_status", "text_remove", "text_prepare", "protection_reassess", "maintenance_cancel", "history_convert", "storage_reclaim", "host_report", "records", "repeated_families", "repeated_members", "repeated_override", "repeated_analyze", "repeated_cancel", "patch_repeated_pages", "patch_queue_cache", "patch_storage", "trap_decisions", "trap_restore", "atlas_members", "atlas_tile", "atlas_pick", "atlas_generate", "atlas_cancel", "atlas_status", "atlas_view", "atlas_host", "atlas_search", "report", "hosts", "host_graph", "defaults", "patch_fetch", "preview", "results", "list", "create", "detail", "validate", "draft", "activate", "start_run", "continue_run", "duplicate", "delete", "archive", "restore", "command", "status", "operations", "failed", "log", "pipeline"} {
 				action := name
 				routes["/crawls/"+action] = func(ctx context.Context, raw json.RawMessage) (interface{}, error) {
 					return multi.HandleCrawls(ctx, action, raw)
@@ -86,6 +87,21 @@ func NewServerWithOperations(conf config.APIConfig, operations Operations) (*htt
 			http.NotFound(w, r)
 			return
 		}
+		if r.Method == http.MethodGet && r.URL.Path == "/workspace/protection/recovery-policy" {
+			if workspace, ok := operations.(interface {
+				HandleWorkspace(context.Context, string, json.RawMessage) (interface{}, error)
+			}); ok {
+				value, e := workspace.HandleWorkspace(r.Context(), "protection", json.RawMessage(`{"action":"recovery_policy"}`))
+				if e != nil {
+					http.Error(w, e.Error(), 400)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Disposition", `attachment; filename="recovery-policy.json"`)
+				_ = json.NewEncoder(w).Encode(value)
+				return
+			}
+		}
 		if r.Method == http.MethodGet && r.URL.Path == "/workspace/protection/report" {
 			if export, ok := operations.(interface {
 				ProtectionReport(context.Context, string) (interface{}, error)
@@ -98,6 +114,30 @@ func NewServerWithOperations(conf config.APIConfig, operations Operations) (*htt
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("Content-Disposition", `attachment; filename="protection-report.json"`)
 				_ = json.NewEncoder(w).Encode(value)
+				return
+			}
+		}
+
+		if r.Method == http.MethodGet && r.URL.Path == "/crawls/storage_audit/export" {
+			if exporter, ok := operations.(interface {
+				StreamStorageAudit(context.Context, string, string, string, uint64, io.Writer) error
+			}); ok {
+				revision, e := strconv.ParseUint(r.URL.Query().Get("revision"), 10, 64)
+				if e != nil {
+					http.Error(w, "revision required", 400)
+					return
+				}
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Hour))
+				w.Header().Set("Content-Type", "application/gzip")
+				w.Header().Set("Content-Disposition", `attachment; filename="frontier-audit.jsonl.gz"`)
+				tracked := &auditWriter{writer: w}
+				if e = exporter.StreamStorageAudit(r.Context(), r.URL.Query().Get("crawl_id"), r.URL.Query().Get("run_id"), r.URL.Query().Get("id"), revision, tracked); e != nil {
+					if !tracked.started {
+						w.Header().Del("Content-Disposition")
+						http.Error(w, "frontier audit failed; inspect operation status", 400)
+					}
+					log.WithError(e).Warn("Frontier audit did not complete")
+				}
 				return
 			}
 		}
@@ -220,3 +260,10 @@ func (s *requestHandler) respond(httpCode int, apiResp APIResponse) {
 		return
 	}
 }
+
+type auditWriter struct {
+	writer  io.Writer
+	started bool
+}
+
+func (w *auditWriter) Write(p []byte) (int, error) { w.started = true; return w.writer.Write(p) }

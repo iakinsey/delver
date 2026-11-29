@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/iakinsey/delver/config"
+	"github.com/iakinsey/delver/content"
+	"github.com/iakinsey/delver/repetition"
 	"os"
 	"reflect"
 	"strings"
@@ -258,7 +260,10 @@ func (s *compositeExtractor) OnMessageContext(ctx context.Context, msg types.Mes
 	}
 
 	if !meta.Success && meta.StoreKey == "" {
-		failed := message.CompositeAnalysis{FetcherResponse: meta, Features: map[string]interface{}{}}
+		failed, prepareErr := s.prepareContent(message.CompositeAnalysis{FetcherResponse: meta, Features: map[string]interface{}{}})
+		if prepareErr != nil {
+			return nil, prepareErr
+		}
 		if err := transformers.SendContext(ctx, s.TransformerQueue, string(meta.RequestID), types.CompositeAnalysisType, failed); err != nil {
 			return nil, err
 		}
@@ -281,6 +286,11 @@ func (s *compositeExtractor) OnMessageContext(ctx context.Context, msg types.Mes
 	if composite == nil {
 		return nil, extractorErr
 	}
+	prepared, prepareErr := s.prepareContent(*composite)
+	if prepareErr != nil {
+		return nil, prepareErr
+	}
+	composite = &prepared
 	result = *composite
 
 	transformerErr := transformers.SendContext(ctx,
@@ -295,6 +305,18 @@ func (s *compositeExtractor) OnMessageContext(ctx context.Context, msg types.Mes
 	}
 
 	return result, extractorErr
+}
+
+func (s *compositeExtractor) prepareContent(c message.CompositeAnalysis) (message.CompositeAnalysis, error) {
+	settings := repetition.Default()
+	if s.configuration.RepeatedPages != nil {
+		settings = *s.configuration.RepeatedPages
+	}
+	c, e := content.Prepare(c, string(c.RequestID), settings, s.configuration.HTTPClient.Protection, s.configuration.RetainTextContent, s.configuration.ContentBodyFields...)
+	if e != nil {
+		return c, e
+	}
+	return c, content.Enforce(c, s.configuration.HTTPClient.Protection, s.configuration.HTTPClient.ProtectionCrawl, s.configuration.HTTPClient.ProtectionRun, s.configuration.HTTPClient.RestrictedPurgeDepth)
 }
 
 func (s *compositeExtractor) OnComplete() { s.active.Wait() }
@@ -349,6 +371,10 @@ func (s *compositeExtractor) getExtractors() []extractors.Extractor {
 			ext := s.getExtractor(name)
 			if ext == nil {
 				s.initErr = fmt.Errorf("unknown extractor %s", name)
+				return
+			}
+			if registered, ok := extractors.Registered(name); ok && registered.BodyOutput && ext.Name() != name {
+				s.initErr = fmt.Errorf("body-output extractor name must match registration %s", name)
 				return
 			}
 			s.cached = append(s.cached, ext)
@@ -434,5 +460,9 @@ func (s *compositeExtractor) OnCommit(msg types.Message) error {
 	if meta.StoreKey == "" {
 		return nil
 	}
-	return s.ObjectStore.Delete(meta.StoreKey)
+	err := s.ObjectStore.Delete(meta.StoreKey)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
 }
