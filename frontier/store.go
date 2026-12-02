@@ -577,99 +577,118 @@ func (s *Store) Pending(ctx context.Context, after string, limit int) ([]Candida
 	return out, cursor, err
 }
 func (s *Store) Reserve(ctx context.Context, c Candidate) (Candidate, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return c, err
-	}
-	err := s.update(func(tx *badger.Txn) error {
-		if err := read(tx, "u/"+c.Request.URI, &c); err != nil {
+	err := s.policy.GuardMany([]string{c.Request.URI}, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if c.State != "pending" && c.State != "reserved" {
-			return fmt.Errorf("candidate unavailable")
-		}
-		if s.trapBlocked(tx, c.Request.URI) {
-			return ErrTrapExcluded
-		}
-		if c.State == "pending" {
-			var dispatched int64
-			if e := read(tx, "meta/dispatched", &dispatched); e != nil && e != badger.ErrKeyNotFound {
-				return e
-			}
-			if s.params.MaxDispatches > 0 && dispatched >= s.params.MaxDispatches {
-				return ErrDispatchBudget
-			}
-			var next int64
-			if e := read(tx, "cool/"+c.Request.Host, &next); e != nil && e != badger.ErrKeyNotFound {
-				return e
-			}
-			if next > time.Now().UnixNano() {
-				return ErrCooling
-			}
-			delay := time.Duration(s.params.OriginDelay)
-			if p := s.params.Retry; p != nil {
-				var failures int
-				read(tx, "failures/"+c.Request.Host, &failures)
-				if failures >= p.FailureThreshold {
-					delay = p.ProbeInterval.Value()
-				}
-			}
-			if err := writeTTL(tx, "cool/"+c.Request.Host, time.Now().Add(delay).UnixNano(), delay+time.Second); err != nil {
-				return err
-			}
-		}
-		if c.State == "pending" {
-			if err := write(tx, fmt.Sprintf("reserved/%020d/%s", c.Sequence, c.Request.URI), c.Request.URI); err != nil {
-				return err
-			}
-			if err := increment(tx, "meta/reserved", 1); err != nil {
-				return err
-			}
-			if err := increment(tx, "meta/dispatched", 1); err != nil {
-				return err
-			}
-		}
-		c.State = "reserved"
-		return write(tx, "u/"+c.Request.URI, c)
+		return s.update(func(tx *badger.Txn) error { return s.reserveTx(tx, &c) })
 	})
+	if err == nil {
+		s.publicationMetric("reservation_commits", 1)
+	}
 	return c, err
 }
-func (s *Store) Published(c Candidate) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.update(func(tx *badger.Txn) error {
-		var current Candidate
-		if err := read(tx, "u/"+c.Request.URI, &current); err != nil {
-			if err == badger.ErrKeyNotFound && errors.Is(s.policy.Check(c.Request.URI), protection.ErrBlocked) {
-				return nil
+
+func (s *Store) reserveTx(tx *badger.Txn, c *Candidate) error {
+	if err := read(tx, "u/"+c.Request.URI, c); err != nil {
+		return err
+	}
+	if c.State != "pending" && c.State != "reserved" {
+		return fmt.Errorf("candidate unavailable")
+	}
+	if s.trapBlocked(tx, c.Request.URI) {
+		return ErrTrapExcluded
+	}
+	if c.State == "pending" {
+		var dispatched int64
+		if e := read(tx, "meta/dispatched", &dispatched); e != nil && e != badger.ErrKeyNotFound {
+			return e
+		}
+		if s.params.MaxDispatches > 0 && dispatched >= s.params.MaxDispatches {
+			return ErrDispatchBudget
+		}
+		var next int64
+		if e := read(tx, "cool/"+c.Request.Host, &next); e != nil && e != badger.ErrKeyNotFound {
+			return e
+		}
+		if next > time.Now().UnixNano() {
+			return ErrCooling
+		}
+		delay := time.Duration(s.params.OriginDelay)
+		if p := s.params.Retry; p != nil {
+			var failures int
+			read(tx, "failures/"+c.Request.Host, &failures)
+			if failures >= p.FailureThreshold {
+				delay = p.ProbeInterval.Value()
 			}
+		}
+		if err := writeTTL(tx, "cool/"+c.Request.Host, time.Now().Add(delay).UnixNano(), delay+time.Second); err != nil {
 			return err
 		}
-		if current.State != "reserved" {
+	}
+	if c.State == "pending" {
+		if err := write(tx, fmt.Sprintf("reserved/%020d/%s", c.Sequence, c.Request.URI), c.Request.URI); err != nil {
+			return err
+		}
+		if err := increment(tx, "meta/reserved", 1); err != nil {
+			return err
+		}
+		if err := increment(tx, "meta/dispatched", 1); err != nil {
+			return err
+		}
+	}
+	c.State = "reserved"
+	return write(tx, "u/"+c.Request.URI, c)
+}
+
+func (s *Store) Published(c Candidate) error {
+	err := s.policy.GuardMany([]string{c.Request.URI}, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.update(func(tx *badger.Txn) error { return s.publishedTx(tx, c) })
+	})
+	if errors.Is(err, protection.ErrBlocked) {
+		return nil
+	}
+	if err == nil {
+		s.publicationMetric("acknowledgment_commits", 1)
+	}
+	return err
+}
+func (s *Store) publishedTx(tx *badger.Txn, c Candidate) error {
+	var current Candidate
+	if err := read(tx, "u/"+c.Request.URI, &current); err != nil {
+		if err == badger.ErrKeyNotFound && errors.Is(s.policy.Check(c.Request.URI), protection.ErrBlocked) {
 			return nil
 		}
-		if err := tx.Delete([]byte(fmt.Sprintf("reserved/%020d/%s", current.Sequence, current.Request.URI))); err != nil {
+		return err
+	}
+	if current.State != "reserved" || current.Request.RequestID != c.Request.RequestID || current.Request.Attempt != c.Request.Attempt || current.Request.BetterTraversalThan(c.Request) {
+		return nil
+	}
+	if err := tx.Delete([]byte(fmt.Sprintf("reserved/%020d/%s", current.Sequence, current.Request.URI))); err != nil {
+		return err
+	}
+	if err := increment(tx, "meta/reserved", -1); err != nil {
+		return err
+	}
+	current.State = "dispatched"
+	if s.hasRepeated.Load() && current.Request.Attempt == 0 {
+		if err := increment(tx, "repeated/dispatch_step", 1); err != nil {
 			return err
 		}
-		if err := increment(tx, "meta/reserved", -1); err != nil {
-			return err
-		}
-		current.State = "dispatched"
-		if s.hasRepeated.Load() && current.Request.Attempt == 0 {
-			if err := increment(tx, "repeated/dispatch_step", 1); err != nil {
-				return err
-			}
-		}
-		if err := schedule(tx, current, true); err != nil {
-			return err
-		}
-		if err := tx.Delete([]byte(index(current))); err != nil {
-			return err
-		}
-		return write(tx, "u/"+current.Request.URI, current)
-	})
+	}
+	if err := schedule(tx, current, true); err != nil {
+		return err
+	}
+	if err := tx.Delete([]byte(index(current))); err != nil {
+		return err
+	}
+	return write(tx, "u/"+current.Request.URI, current)
 }
+
 func expiry(t int64, kind, uri string) string { return fmt.Sprintf("e/%020d/%s/%s", t, kind, uri) }
 func (s *Store) Outcome(r message.FetcherResponse) error {
 	return s.outcome(r, nil)
@@ -703,6 +722,13 @@ func (s *Store) outcome(r message.FetcherResponse, observation func(*badger.Txn)
 			}
 			if err := increment(tx, "meta/reserved", -1); err != nil {
 				return err
+			}
+			// A fetch can finish before its publisher records the queue write.
+			// Whichever callback first leaves reserved owns this fresh turn.
+			if s.hasRepeated.Load() && c.Request.Attempt == 0 {
+				if err := increment(tx, "repeated/dispatch_step", 1); err != nil {
+					return err
+				}
 			}
 		}
 		if retried, err := s.scheduleRetry(tx, &c, r); err != nil || retried {

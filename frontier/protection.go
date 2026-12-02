@@ -59,8 +59,7 @@ func (s *Store) PurgeMatching(ctx context.Context, match func(string) bool) erro
 			}
 			count := 0
 			last := cursor
-			s.mu.Lock()
-			e := s.update(func(tx *badger.Txn) error {
+			scan := func(tx *badger.Txn) error {
 				opts := badger.DefaultIteratorOptions
 				opts.PrefetchValues = false
 				opts.Prefix = []byte(prefix)
@@ -286,8 +285,8 @@ func (s *Store) PurgeMatching(ctx context.Context, match func(string) bool) erro
 					}
 				}
 				return nil
-			})
-			s.mu.Unlock()
+			}
+			e := s.purgeChunk(scan, func() { count, last = 0, cursor })
 			if e != nil {
 				return e
 			}

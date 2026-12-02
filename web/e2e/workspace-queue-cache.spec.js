@@ -51,10 +51,16 @@ for (const mobile of [false, true])
       exact: true,
     });
     await metrics.locator("summary").click();
-    const capacity = metrics.getByText(/^requests: cache capacity bytes:/);
+    const capacity = metrics
+      .getByText(/^requests:/)
+      .filter({ hasText: "cache capacity bytes:" });
     await expect(capacity).toBeVisible();
     expect(
-      Number((await capacity.innerText()).split(":").at(-1).replace(/\D/g, "")),
+      Number(
+        (await capacity.innerText())
+          .match(/cache capacity bytes:\s*([\d,]+)/)[1]
+          .replaceAll(",", ""),
+      ),
     ).toBe(1024 * 1024 * 1024);
     await expect(metrics.getByText(/^Inspection:/)).toBeVisible();
     await expect(metrics.getByText(/^Inspection:/)).toContainText("bytes peak");

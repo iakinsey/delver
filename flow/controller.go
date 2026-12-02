@@ -43,12 +43,13 @@ type Totals struct {
 	Overload  int64 `json:"overload"`
 }
 type DispatchStatus struct {
-	Reason    string `json:"reason"`
-	Inspected int    `json:"inspected"`
-	Cooling   int    `json:"cooling"`
-	Eligible  int    `json:"eligible"`
-	Published int    `json:"published"`
-	Complete  bool   `json:"sweep_complete"`
+	Reason       string `json:"reason"`
+	Inspected    int    `json:"inspected"`
+	Cooling      int    `json:"cooling"`
+	Eligible     int    `json:"eligible"`
+	Published    int    `json:"published"`
+	Complete     bool   `json:"sweep_complete"`
+	HostDeferred int    `json:"host_deferred"`
 }
 type Snapshot struct {
 	Dispatch            DispatchStatus `json:"dispatch"`
@@ -76,6 +77,8 @@ type Snapshot struct {
 	Pressure       Pressure             `json:"pressure"`
 }
 type Controller struct {
+	originLocal map[string]*originCounts // shared by this crawl's native request queues; broker.originMu
+
 	dispatch                    DispatchStatus
 	broker                      *broker
 	queueBlocked, memoryBlocked bool
@@ -121,12 +124,16 @@ type waiter struct {
 	granted bool
 }
 type broker struct {
-	limits     ExecutionLimits
-	mu         sync.Mutex
-	registered map[string]*Controller
-	active     map[string]int
-	used       int
-	waiters    []*waiter
+	originMu       sync.Mutex
+	originCounts   map[string]*originCounts
+	originAccounts map[string]*OriginAccount
+	originChanged  chan struct{}
+	limits         ExecutionLimits
+	mu             sync.Mutex
+	registered     map[string]*Controller
+	active         map[string]int
+	used           int
+	waiters        []*waiter
 }
 
 var global = *NewBroker(DefaultExecutionLimits())
@@ -296,9 +303,35 @@ func (c *Controller) DispatchBounds(current int) (int, int, int, string) {
 	}
 	return n, target, c.policy.CandidateWindow, "capacity available"
 }
+
+// DispatchQueueBounds separates usable legacy backlog from the physical cap.
+func (c *Controller) DispatchQueueBounds(current, raw int) (int, int, int, string) {
+	n, target, window, reason := c.DispatchBounds(current)
+	c.mu.Lock()
+	hard := c.policy.QueueHardLimit
+	c.mu.Unlock()
+	if raw >= hard {
+		return 0, target, window, "fetch queue hard limit"
+	}
+	if n > hard-raw {
+		n = hard - raw
+	}
+	return n, target, window, reason
+}
+func (c *Controller) ReportHostDeferred(n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.dispatch.HostDeferred = n
+	c.counters["selection_host_deferred"] += int64(n)
+}
+func (c *Controller) HostAdmissionDeferred() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.dispatch.HostDeferred > 0
+}
 func (c *Controller) Measure(name string, d time.Duration) {
 	switch name {
-	case "attempt", "connect", "tls", "headers", "body", "execution_wait", "origin_wait", "inspection_wait", "storage", "queue_wait", "frontier_storage":
+	case "attempt", "connect", "tls", "headers", "body", "execution_wait", "origin_wait", "inspection_wait", "storage", "queue_wait", "frontier_storage", "publication_reservation", "publication_enqueue", "publication_acknowledgment", "publisher_maintenance", "publisher_selection":
 	default:
 		return
 	}
@@ -598,7 +631,7 @@ func (c *Controller) Counter(key string, n int64) {
 // Counters accepted from workers use the same bounded names during restore.
 func incrementedCounter(key string) bool {
 	switch key {
-	case "storage_conflicts", "storage_failures", "storage_operations", "feed_policy_skips", "body_mapped", "body_buffered", "object_splice_bytes", "object_buffered_bytes":
+	case "storage_conflicts", "storage_failures", "storage_operations", "feed_policy_skips", "body_mapped", "body_buffered", "object_splice_bytes", "object_buffered_bytes", "publication_reservation_commits", "publication_acknowledgment_commits":
 		return true
 	default:
 		return false
@@ -673,7 +706,7 @@ func (c *Controller) ReportDispatch(inspected, cooling, eligible, published int,
 	defer c.mu.Unlock()
 	c.runnable = eligible > 0
 	c.runnableAt = time.Now()
-	c.dispatch = DispatchStatus{reason, inspected, cooling, eligible, published, complete}
+	c.dispatch = DispatchStatus{Reason: reason, Inspected: inspected, Cooling: cooling, Eligible: eligible, Published: published, Complete: complete}
 	for k, v := range map[string]int{"selection_inspected": inspected, "selection_cooling": cooling, "selection_eligible": eligible, "selection_published": published} {
 		c.counters[k] += int64(v)
 	}

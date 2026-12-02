@@ -87,7 +87,7 @@ test-protection-benchmark:
 .PHONY: test-efficiency-benchmark
 test-efficiency-benchmark:
 	@test -n "$(BASELINE_TEST_BIN)" && test -n "$(CANDIDATE_TEST_BIN)" && test -n "$(EFFICIENCY_BENCHMARK)" || (echo 'BASELINE_TEST_BIN, CANDIDATE_TEST_BIN and EFFICIENCY_BENCHMARK are required'; exit 1)
-	python3 scripts/benchmark-efficiency.py --baseline "$(BASELINE_TEST_BIN)" --candidate "$(CANDIDATE_TEST_BIN)" --benchmark "$(EFFICIENCY_BENCHMARK)" --benchtime "$(or $(BENCHTIME),3s)" --cpu "$(or $(BENCH_CPU),0)" --procs "$(or $(BENCH_PROCS),1)" --output "$(VALIDATION_ROOT)/efficiency-benchmark"
+	python3 scripts/benchmark-efficiency.py --baseline "$(BASELINE_TEST_BIN)" --candidate "$(CANDIDATE_TEST_BIN)" --benchmark "$(EFFICIENCY_BENCHMARK)" --benchtime "$(or $(BENCHTIME),3s)" --cpu "$(or $(BENCH_CPU),0)" --procs "$(or $(BENCH_PROCS),1)" --metric "$(or $(BENCH_METRIC),ns/op)" $(if $(filter 1 true,$(BENCH_HIGHER_IS_BETTER)),--larger-is-better) --output "$(VALIDATION_ROOT)/efficiency-benchmark"
 
 .PHONY: test-records-million
 test-records-million:

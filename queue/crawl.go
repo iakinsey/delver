@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/dgraph-io/badger/v3"
+	"github.com/iakinsey/delver/flow"
 	"github.com/iakinsey/delver/protection"
 	"github.com/iakinsey/delver/types"
 	"github.com/iakinsey/delver/types/message"
@@ -14,6 +15,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,8 +35,14 @@ type crawlRecord struct {
 	Attempts int
 }
 type crawlQueue struct {
-	content *ContentPolicy
-	policy  *protection.Policy
+	commits        atomic.Uint64
+	originMu       sync.RWMutex // protects wiring from the controller startup sampler
+	origins        *flow.OriginAccount
+	originWindow   int
+	originCursor   []byte
+	accountChanges map[string]*crawlRecord // protected by writeMu; applied after commit
+	content        *ContentPolicy
+	policy         *protection.Policy
 	admission
 	db                             *badger.DB
 	params                         CrawlQueueParams
@@ -100,7 +108,15 @@ func crawlURI(raw string) (string, error) {
 
 // Configured cache capacity is separate from resident memory or heap usage.
 func (s *crawlQueue) Performance() map[string]int64 {
-	return map[string]int64{"cache_capacity_bytes": int64(s.params.CacheBudgetMB) << 20}
+	s.originMu.RLock()
+	defer s.originMu.RUnlock()
+	result := map[string]int64{"cache_capacity_bytes": int64(s.params.CacheBudgetMB) << 20, "committed_transactions": int64(s.commits.Load())}
+	if s.origins != nil {
+		for key, value := range s.origins.Metrics() {
+			result[key] = value
+		}
+	}
+	return result
 }
 func (s *crawlQueue) key(msg types.Message) ([]byte, error) {
 	var req message.FetcherRequest
@@ -146,9 +162,16 @@ func (s *crawlQueue) putProtected(ctx context.Context, msg types.Message, priori
 		return fmt.Errorf("crawl queue stopped")
 	default:
 	}
-	key, err := s.key(msg)
+	normalized, err := s.normalizeMessage(msg)
 	if err != nil {
 		return err
+	}
+	return s.update(ctx, func(txn *badger.Txn) error { return s.putRecord(txn, normalized) })
+}
+func (s *crawlQueue) normalizeMessage(msg types.Message) (types.Message, error) {
+	_, err := s.key(msg)
+	if err != nil {
+		return msg, err
 	}
 	var normalized message.FetcherRequest
 	json.Unmarshal(msg.Message, &normalized)
@@ -161,65 +184,72 @@ func (s *crawlQueue) putProtected(ctx context.Context, msg types.Message, priori
 	}
 	msg.Message, err = json.Marshal(normalized)
 	if err != nil {
-		return err
+		return msg, err
 	}
 	if msg.ID == "" {
 		msg.ID = string(types.NewV4())
 	}
-	return s.update(ctx, func(txn *badger.Txn) error {
-		item, err := txn.Get(key)
-		if err == nil {
-			var old crawlRecord
-			if err = item.Value(func(data []byte) error { return json.Unmarshal(data, &old) }); err != nil {
-				return err
-			}
-			var incoming, existing message.FetcherRequest
-			if err := json.Unmarshal(msg.Message, &incoming); err != nil {
-				return err
-			}
-			if err := json.Unmarshal(old.Message.Message, &existing); err != nil {
-				return err
-			}
-			newGeneration := s.params.AcceptFrontierGenerations && incoming.FrontierGeneration != "" && incoming.FrontierGeneration != existing.FrontierGeneration
-			if newGeneration && old.State == "leased" {
-				return fmt.Errorf("previous frontier generation is still leased")
-			}
-			// A new generation owns its request identity, even when its path is
-			// better. Only an update within the same generation retains the ID.
-			if !newGeneration && incoming.BetterTraversalThan(existing) && old.State != "failed" {
-				incoming.RequestID = existing.RequestID
-				data, err := json.Marshal(incoming)
-				if err != nil {
-					return err
-				}
-				old.Message.Message = data
-				if old.State == "completed" {
-					old.State = "pending"
-				}
-				if old.State != "leased" {
-					if err := txn.Delete(append([]byte("outputs\x00"), key...)); err != nil {
-						return err
-					}
-				}
-				data, err = json.Marshal(old)
-				if err != nil {
-					return err
-				}
-				return s.setRecord(txn, key, data)
-			}
-			if old.State != "completed" || (!newGeneration && (s.params.RecrawlAfter <= 0 || time.Since(time.Unix(0, old.Updated)) < s.params.RecrawlAfter)) {
-				return nil
-			}
-		} else if err != badger.ErrKeyNotFound {
-			return err
-		}
-		data, err := json.Marshal(crawlRecord{Message: msg, State: "pending", Updated: time.Now().UnixNano()})
-		if err != nil {
-			return err
-		}
-		return s.setRecord(txn, key, data)
-	})
+	return msg, nil
 }
+func (s *crawlQueue) putRecord(txn *badger.Txn, msg types.Message) error {
+	key, err := s.key(msg)
+	if err != nil {
+		return err
+	}
+
+	item, err := txn.Get(key)
+	if err == nil {
+		var old crawlRecord
+		if err = item.Value(func(data []byte) error { return json.Unmarshal(data, &old) }); err != nil {
+			return err
+		}
+		var incoming, existing message.FetcherRequest
+		if err := json.Unmarshal(msg.Message, &incoming); err != nil {
+			return err
+		}
+		if err := json.Unmarshal(old.Message.Message, &existing); err != nil {
+			return err
+		}
+		newGeneration := s.params.AcceptFrontierGenerations && incoming.FrontierGeneration != "" && incoming.FrontierGeneration != existing.FrontierGeneration
+		if newGeneration && old.State != "completed" {
+			return fmt.Errorf("%w %s", ErrGenerationPending, old.State)
+		}
+		// A new generation owns its request identity, even when its path is
+		// better. Only an update within the same generation retains the ID.
+		if !newGeneration && incoming.BetterTraversalThan(existing) && old.State != "failed" {
+			incoming.RequestID = existing.RequestID
+			data, err := json.Marshal(incoming)
+			if err != nil {
+				return err
+			}
+			old.Message.Message = data
+			if old.State == "completed" {
+				old.State = "pending"
+			}
+			if old.State != "leased" {
+				if err := txn.Delete(append([]byte("outputs\x00"), key...)); err != nil {
+					return err
+				}
+			}
+			data, err = json.Marshal(old)
+			if err != nil {
+				return err
+			}
+			return s.setRecord(txn, key, data)
+		}
+		if old.State != "completed" || (!newGeneration && (s.params.RecrawlAfter <= 0 || time.Since(time.Unix(0, old.Updated)) < s.params.RecrawlAfter)) {
+			return nil
+		}
+	} else if err != badger.ErrKeyNotFound {
+		return err
+	}
+	data, err := json.Marshal(crawlRecord{Message: msg, State: "pending", Updated: time.Now().UnixNano()})
+	if err != nil {
+		return err
+	}
+	return s.setRecord(txn, key, data)
+}
+
 func (s *crawlQueue) Prepare() error {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
@@ -234,6 +264,7 @@ func (s *crawlQueue) Prepare() error {
 		return err
 	}
 	counts := map[string]int64{"pending": 0, "leased": 0, "completed": 0, "failed": 0}
+	rebuilt := map[string]*crawlRecord{}
 	batch := s.db.NewWriteBatch()
 	defer batch.Cancel()
 	err := s.db.View(func(txn *badger.Txn) error {
@@ -250,6 +281,7 @@ func (s *crawlQueue) Prepare() error {
 				record.State = "pending"
 				changed = true
 			}
+
 			if s.params.AcceptFrontierGenerations && s.frontierIdentity != nil && record.State != "failed" {
 				var queued message.FetcherRequest
 				if err := json.Unmarshal(record.Message.Message, &queued); err != nil {
@@ -284,6 +316,10 @@ func (s *crawlQueue) Prepare() error {
 					return err
 				}
 			}
+			if s.origins != nil && (record.State == "pending" || record.State == "leased") {
+				copy := record
+				rebuilt[string(item.KeyCopy(nil))] = &copy
+			}
 			counts[record.State]++
 			if record.State == "pending" {
 				if err := batch.Set(append([]byte("active\x00"), item.KeyCopy(nil)...), nil); err != nil {
@@ -311,7 +347,15 @@ func (s *crawlQueue) Prepare() error {
 	if err := batch.Set([]byte("active_ready\x00"+s.params.CrawlID), []byte{1}); err != nil {
 		return err
 	}
-	return batch.Flush()
+	if err := batch.Flush(); err != nil {
+		return err
+	}
+	for key, record := range rebuilt {
+		if err := s.observeOrigin(key, record); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *crawlQueue) Start() error {
@@ -330,6 +374,10 @@ func (s *crawlQueue) perform() {
 	defer s.releaseAll()
 	ctx, cancel := queueContext(s.done)
 	defer cancel()
+	if s.origins != nil {
+		s.performOrigins(ctx)
+		return
+	}
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -421,6 +469,9 @@ func (s *crawlQueue) Close() error {
 	s.Stop()
 	var err error
 	s.closeOnce.Do(func() { s.dbMu.Lock(); defer s.dbMu.Unlock(); s.closed = true; err = s.db.Close() })
+	if s.origins != nil {
+		s.origins.Close()
+	}
 	return err
 }
 func (s *crawlQueue) GetChannel() chan types.Message { return s.channel }
@@ -682,7 +733,13 @@ func (s *crawlQueue) setRecord(txn *badger.Txn, key, data []byte) error {
 	if err != nil {
 		return err
 	}
-	return txn.Set(key, data)
+	if err := txn.Set(key, data); err != nil {
+		return err
+	}
+	if s.accountChanges != nil {
+		s.accountChanges[string(key)] = &record
+	}
+	return nil
 }
 func (s *crawlQueue) Health() string {
 	s.healthMu.Lock()
@@ -755,8 +812,28 @@ func (s *crawlQueue) adjustCount(tx *badger.Txn, state string, delta int64) erro
 func (s *crawlQueue) transaction(fn func(*badger.Txn) error) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return s.db.Update(fn)
+	if s.origins != nil {
+		s.accountChanges = map[string]*crawlRecord{}
+	}
+	defer func() { s.accountChanges = nil }()
+	if err := s.db.Update(fn); err != nil {
+		return err
+	}
+	s.commits.Add(1)
+	for key, record := range s.accountChanges {
+		if err := s.observeOrigin(key, record); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func (s *crawlQueue) PauseDispatch(paused bool) { s.admission.pauseDispatch(paused) }
-func (s *crawlQueue) DispatchActive() int       { return s.admission.dispatchActive() }
+func (s *crawlQueue) PauseDispatch(paused bool) {
+	s.admission.pauseDispatch(paused)
+	s.originMu.RLock()
+	defer s.originMu.RUnlock()
+	if s.origins != nil {
+		s.origins.SetPaused(paused)
+	}
+}
+func (s *crawlQueue) DispatchActive() int { return s.admission.dispatchActive() }

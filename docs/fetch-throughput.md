@@ -26,6 +26,27 @@ After **Failures before host cooldown**, failed hosts enter an exponentially inc
 
 The publisher refills below **Fetch refill low watermark multiplier × effective concurrency**, targeting **Fetch queue target multiplier × effective concurrency**. **Fetch queue hard ceiling** and **Maximum refill batch** bound each refill. **Candidate selection window** bounds the candidate set. Existing work above a newly reduced target drains naturally. These controls work through the existing frontier publisher job and durable queue, rather than a separate crawl loop.
 
+The native crawl queue accounts for outstanding work per origin in the workspace
+broker. Publication leaves excess busy-origin requests in the frontier. Queue
+delivery uses bounded rotating scans to reach ready origins before acquiring
+execution capacity. Accounting is rebuilt from durable records at startup;
+duplicate publication does not claim another origin credit. HTTP gates remain
+authoritative for redirects and pacing.
+
+Legacy busy-origin backlog contributes only usable origin capacity to the refill
+watermark. All outstanding records still count against the hard ceiling.
+`host_deferred` reports filtered candidates; queue metrics include
+`admission_ready`, `origin_outstanding`, and `origin_executing`. Native fetch demand
+uses admission-ready work. Custom queues retain execution/HTTP limits and
+single-record publication fallbacks.
+
+Native publication batches reservations, queue inserts, and acknowledgments
+separately, up to 128 records and existing refill/capacity bounds. Every stage
+commits synchronously. Confirmed prefixes survive partial failures, and
+reservations remain replayable until insertion and acknowledgment succeed.
+Ready frontier work is published before bounded discovery maintenance; an empty
+frontier runs maintenance and retries selection once. No batching delay is added.
+
 Downstream queue and memory watermarks pause new admission and publication, then resume below the configured low watermarks. Memory pressure includes Go heap usage and anonymous response mappings. Low disk space on configured storage/output paths and queue/storage health errors also pause admission. Sampling is periodic, so already admitted work may finish and enqueue results after a watermark is crossed. These are backpressure thresholds, not hard limits on RSS or disk usage. The memory default is one quarter of detected physical/cgroup memory, capped at 4096 MiB (minimum 64 MiB); its resume threshold is 75% of that value. The free-disk default is 64 MiB. Configure these for the number and size of stores you intend to run.
 
 ## Adaptive control
@@ -116,6 +137,57 @@ timer. The runner does not accept a remote host and does not initiate Tor
 traffic. Workloads use synthetic data and local fixtures. Run builds and test
 suites separately from measurements. `--storage-root /dev/shm` selects a tmpfs
 comparison; persistent-disk durability and scale gates remain separate.
+
+`BenchmarkRPSSustainedPipeline` measures warm throughput through the actual
+protected fetch, extraction, frontier, report, and durable queue paths. Its
+`small`, `backlog`, and `cleanup` cases use a local HTTP fixture. Setup and
+shutdown are excluded from the reported throughput; the first thirty seconds are
+warmup (`DELVER_DIAG_WARMUP` can increase this window). Set
+`DELVER_RPS_DIAG=1`, `DELVER_DIAG_ROOT` to private evidence storage,
+and optionally `DELVER_DIAG_DURATION=90s` (minimum 45 seconds). Each case also
+reports process CPU and allocated bytes per successful page during measurement.
+The cleanup case runs concurrent frontier cleanup. Its response data is synthetic.
+The large cases preload 600,000 staged records and assert that their encoded
+key/value size exceeds the configured 64 MiB frontier database cache budget.
+
+For alternating sustained comparisons, compile the same fixture against both
+revisions and use the existing target with `BENCHTIME=1x`,
+`EFFICIENCY_BENCHMARK='^BenchmarkRPSSustainedPipeline$'`,
+`BENCH_METRIC=successes/s`, and `BENCH_HIGHER_IS_BETTER=1`.
+Set `BENCH_CPU` to a Linux affinity list, such as `0-7`, and `BENCH_PROCS` to the
+same Go processor count for both binaries. Variation and control drift are then
+evaluated on sustained successful throughput, rather than fixture setup time.
+Compare `unique-html/s` as well. Per-process resource totals still include setup;
+use the measurement-window metrics for CPU and allocation attribution.
+Unchanged baseline controls run before and after the five alternating pairs.
+
+For connected native frontier pipelines, accumulators durably stage discoveries
+and the recurring publisher performs bounded admission passes. Standalone
+accumulators and custom-resource pipelines retain immediate admission. Queue
+writes, reservations, and publication acknowledgments retain their synchronous
+durability boundaries.
+
+When the last bounded selection pass deferred work for host capacity, native
+capacity releases also wake the existing publisher job. Ordinary refills retain
+polling, avoiding extra maintenance on every completion. The polling interval
+remains a recovery fallback. This does not change host or execution limits.
+Custom queues without the optional notification hook retain polling.
+
+After a host-capacity rejection, the publisher filters the remaining bounded
+window once before selecting again. Deferred URLs stay in the frontier and do
+not consume traversal or priority turns. This avoids repeatedly selecting each
+URL in a saturated-host prefix.
+
+Discovery admission fits batches to available frontier slots while keeping
+known-path updates together. It retains the separate durable staging receipt
+checkpoint and per-record fallback for constrained or rejected windows.
+
+Protection cleanup inspects bounded, nonmatching chunks in read transactions
+without the frontier writer mutex. A chunk needing changes is re-read under
+that mutex and committed through the existing synchronous update path. Its
+speculative seek position is discarded before the re-read. Protection checks,
+write fences, deletion verification, and the 128-record chunk bound remain in
+place.
 
 Individual workloads are selectable through normal `go test -bench` commands:
 `BenchmarkProtectionEfficiency`, `BenchmarkProtectedResponseSizes`,

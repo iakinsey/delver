@@ -19,7 +19,11 @@ type jobManager struct {
 }
 
 func NewJobManager(worker Worker, outbox queue.Queue, delay time.Duration) WorkerManager {
-	timer := queue.NewTimerQueue(queue.TimerQueueParams{Delay: delay})
+	params := queue.TimerQueueParams{Delay: delay}
+	if source, ok := worker.(interface{ Wakeup() <-chan struct{} }); ok {
+		params.Wakeup = source.Wakeup
+	}
+	timer := queue.NewTimerQueue(params)
 	manager := NewWorkerManager(worker, timer, outbox)
 
 	return &jobManager{

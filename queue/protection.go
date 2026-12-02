@@ -169,6 +169,9 @@ func (s *crawlQueue) PurgeMatching(ctx context.Context, match func(string) bool)
 							if e = tx.Delete(key); e != nil {
 								return e
 							}
+							if s.accountChanges != nil {
+								s.accountChanges[string(key)] = nil
+							}
 						} else if e = tx.Set(key, clean); e != nil {
 							return e
 						}
@@ -195,6 +198,9 @@ func (s *crawlQueue) PurgeMatching(ctx context.Context, match func(string) bool)
 					if e := tx.Delete(k); e != nil {
 						return e
 					}
+				}
+				if s.accountChanges != nil {
+					s.accountChanges[string(key)] = nil
 				}
 			}
 			return nil

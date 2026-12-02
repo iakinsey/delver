@@ -171,6 +171,11 @@ for (const mode of ["fixed", "adaptive"])
           detail.runtime?.runtime?.fetch || detail.runs.at(-1)?.summary?.fetch;
         expect(metrics.effective).toBeLessThanOrEqual(mode === "fixed" ? 4 : 8);
         expect(metrics.active).toBeLessThanOrEqual(metrics.effective);
+        expect(Number.isInteger(metrics.dispatch.host_deferred)).toBe(true);
+        expect(metrics.dispatch.host_deferred).toBeGreaterThanOrEqual(0);
+        await expect(page.getByText(/^Selection:/)).toContainText(
+          "Host deferred:",
+        );
         await expect
           .poll(
             async () =>
@@ -411,6 +416,26 @@ for (const mode of ["fixed", "adaptive"])
       ).toContainText("memory_high", { timeout: 15000 });
       const blocked = await api(request, "detail", { crawl_id: record.id });
       expect(blocked.runtime.runtime.fetch.totals.attempts).toBe(0);
+      await expect
+        .poll(async () => {
+          const current = await api(request, "detail", { crawl_id: record.id });
+          return Number.isInteger(
+            current.runtime.runtime.fetch.pressure.resource_metrics.requests
+              .admission_ready,
+          );
+        })
+        .toBe(true);
+      const panel = page.getByRole("region", {
+        name: "Fetch metrics",
+        exact: true,
+      });
+      await panel.locator("summary").click();
+      await expect(panel.getByText(/^requests:/)).toContainText(
+        "admission ready:",
+      );
+      await expect(panel.getByText(/^Selection:/)).toContainText(
+        "Host deferred:",
+      );
       await page.getByRole("button", { name: "Stop", exact: true }).click();
       await expect(page.locator(".crawl-state")).toHaveText("stopped", {
         timeout: 15000,

@@ -8,6 +8,11 @@ import (
 )
 
 func (s *Store) SetFlow(controller *flow.Controller) { s.controller.Store(controller) }
+func (s *Store) publicationMetric(name string, n int64) {
+	if v := s.controller.Load(); v != nil {
+		v.(*flow.Controller).Counter("publication_"+name, n)
+	}
+}
 func (s *Store) measure(start time.Time, err error) {
 	if value := s.controller.Load(); value != nil {
 		c := value.(*flow.Controller)

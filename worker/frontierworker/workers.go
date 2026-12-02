@@ -47,19 +47,39 @@ type Worker struct {
 	Reporter report.Writer
 	metrics  metrics.MetricSink
 	Params
-	Kind         string
-	lastHost     string
-	step         uint64
-	repeatedStep uint64
-	Selector     frontier.Selector
-	allow, deny  *regexp.Regexp
-	scanCursor   frontier.ScanCursor
-	nextCleanup  time.Time
-	Filters      []frontier.Filter
+	Kind               string
+	lastHost           string
+	step               uint64
+	repeatedStep       uint64
+	Selector           frontier.Selector
+	allow, deny        *regexp.Regexp
+	scanCursor         frontier.ScanCursor
+	nextCleanup        time.Time
+	Filters            []frontier.Filter
+	publisherAdmission bool
+	refillWasEmpty     bool
 }
 
 func (w *Worker) SetProtection(p *protection.Policy) { w.policy = p }
 func (w *Worker) SetReporter(r report.Writer)        { w.Reporter = r }
+
+// Wakeup is optional job-manager wiring, not another scheduling loop. Native
+// queues wake the existing publisher after releasing host admission capacity.
+func (w *Worker) Wakeup() <-chan struct{} {
+	if w.Kind == "publisher" {
+		if w.Flow != nil && !w.Flow.HostAdmissionDeferred() {
+			return nil
+		}
+		if source, ok := w.Output.(interface{ PublicationChanges() <-chan struct{} }); ok {
+			return source.PublicationChanges()
+		}
+	}
+	return nil
+}
+
+// Connected publishers drain durable staging. Standalone accumulators retain
+// immediate admission unless application preparation explicitly connects one.
+func (w *Worker) SetPublisherAdmission(enabled bool) { w.publisherAdmission = enabled }
 
 func New(p Params, kind string) (*Worker, error) {
 	suffixes, err := util.NormalizeHostSuffixes(p.AllowedHostSuffixes)
@@ -288,11 +308,15 @@ func (w *Worker) OnMessageContext(ctx context.Context, m types.Message) (interfa
 	if err := w.Store.StageDiscovery(ctx, id, discoveries); err != nil {
 		return nil, err
 	}
+	if w.publisherAdmission {
+		return nil, nil
+	}
 	_, err = w.Store.DrainDiscovery(ctx, w.BatchSize)
 	return nil, err
 }
 func domain(h string) string { return util.SiteKey(h) }
-func (w *Worker) publish(ctx context.Context) error {
+func (w *Worker) publishReady(ctx context.Context) error {
+	w.refillWasEmpty = false
 	if source, ok := w.Store.(interface{ RepeatedDispatchStep() (uint64, error) }); ok {
 		step, err := source.RepeatedDispatchStep()
 		if err != nil {
@@ -300,6 +324,288 @@ func (w *Worker) publish(ctx context.Context) error {
 		}
 		w.repeatedStep = step
 	}
+
+	var n, raw int64
+	if target, ok := w.Output.(interface{ PublicationState() (int64, int64, error) }); ok {
+		var err error
+		n, raw, err = target.PublicationState()
+		if err != nil {
+			return err
+		}
+	} else {
+		n = w.Output.Len()
+		raw = n
+	}
+	if n < 0 {
+		return fmt.Errorf("fetch queue unavailable")
+	}
+	remaining := w.LowWater - int(n)
+	dispatchReason := "dispatch capacity blocked"
+	if w.Flow != nil {
+		var window int
+		remaining, _, window, dispatchReason = w.Flow.DispatchQueueBounds(int(n), int(raw))
+		w.Window = window
+	}
+	if remaining <= 0 {
+		if w.Flow != nil {
+			w.Flow.ReportDispatch(0, 0, 0, 0, false, dispatchReason)
+		}
+		return nil
+	}
+	if w.Flow == nil && remaining > w.BatchSize {
+		remaining = w.BatchSize
+	}
+	selectionStarted := time.Now()
+	var candidates []frontier.Candidate
+	var err error
+	inspected, cooling := 0, 0
+	complete := true
+	if scanner, ok := w.Store.(interface {
+		ScanCandidates(context.Context, string, frontier.ScanCursor, int) (frontier.CandidatePage, error)
+	}); ok {
+		page, e := scanner.ScanCandidates(ctx, w.Strategy, w.scanCursor, w.Window)
+		err = e
+		if err == nil {
+			if target, ok := w.Store.(interface {
+				ParkTraps(context.Context, []frontier.Candidate) error
+			}); ok {
+				if e := target.ParkTraps(ctx, page.Trapped); e != nil {
+					return e
+				}
+			}
+			for _, excluded := range page.Excluded {
+				if e := w.Store.Outcome(message.FetcherResponse{FetcherRequest: excluded.Request, FailureClass: "excluded", Error: "file extension excluded by crawl policy"}); e != nil {
+					return e
+				}
+				if w.Flow != nil {
+					w.Flow.Record(0, false, false, "excluded", 0, 0, 0)
+				}
+			}
+		}
+		candidates = page.Candidates
+		w.scanCursor = page.Cursor
+		inspected = page.Inspected
+		cooling = page.Cooling
+		complete = page.Complete
+	} else {
+		candidates, err = w.Store.Candidates(ctx, w.Strategy, w.lastHost, w.Window)
+		inspected = len(candidates)
+	}
+	if err != nil {
+		return err
+	}
+	hostDeferred := 0
+	w.refillWasEmpty = len(candidates) == 0 && complete
+	filtered := candidates[:0]
+	for _, c := range candidates {
+		if e := w.policy.Check(c.Request.URI); e != nil {
+			if errors.Is(e, protection.ErrBlocked) {
+				continue
+			}
+			return e
+		}
+		if target, ok := w.Output.(publicationAdmission); ok {
+			ready, e := target.PublicationReady(c.Request)
+			if e != nil {
+				return e
+			}
+			if !ready {
+				hostDeferred++
+				continue
+			}
+		}
+		filtered = append(filtered, c)
+	}
+	candidates = filtered
+	w.publicationTiming("publisher_selection", selectionStarted)
+	eligible, published := len(candidates), 0
+	reason := "no pending work"
+	if hostDeferred > 0 {
+		reason = "host admission capacity"
+	}
+	defer func() {
+		if complete || remaining == 0 {
+			w.scanCursor = frontier.ScanCursor{}
+		}
+		if w.Flow != nil {
+			w.Flow.ReportDispatch(inspected, cooling, eligible, published, complete, reason)
+			w.Flow.ReportHostDeferred(hostDeferred)
+		}
+	}()
+	if !complete {
+		reason = "continuing candidate selection"
+	} else if cooling > 0 {
+		reason = "host cooldown"
+	}
+	var scores map[string]float64
+	if w.Strategy == "adaptive" {
+		scores, err = w.Store.Scores(candidates)
+		if err != nil {
+			return err
+		}
+	}
+	if storage, ok := w.Store.(reservationBatcher); ok && w.Selector == nil {
+		if output, ok := w.Output.(publicationBatchQueue); ok {
+			result, e := w.publishBatches(ctx, storage, output, candidates, remaining, scores)
+			remaining = result.remaining
+			published += result.published
+			eligible -= result.rejected
+			cooling += result.cooling
+			hostDeferred += result.hostDeferred
+			if result.reason != "" {
+				reason = result.reason
+			}
+			if result.reason == "request budget reached" {
+				eligible = 0
+			}
+			return e
+		}
+	}
+	step, repeatedStep, lastHost := w.step, w.repeatedStep, w.lastHost
+	for len(candidates) > 0 && remaining > 0 {
+		at, selectErr := w.selectCandidate(candidates, lastHost, step, repeatedStep, scores)
+		if selectErr != nil {
+			return selectErr
+		}
+
+		c := candidates[at]
+		candidates = append(candidates[:at], candidates[at+1:]...)
+		c, err = w.publishCandidate(ctx, c)
+		if errors.Is(err, errOriginCapacity) {
+			hostDeferred++
+			eligible--
+			reason = "host admission capacity"
+			var skipped int
+			candidates, skipped, err = w.readyPublicationCandidates(ctx, candidates)
+			hostDeferred += skipped
+			eligible -= skipped
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		if errors.Is(err, queue.ErrGenerationPending) {
+			eligible--
+			reason = "previous queue generation pending"
+			continue
+		}
+		if errors.Is(err, frontier.ErrTrapExcluded) {
+			if target, ok := w.Store.(interface {
+				ParkTraps(context.Context, []frontier.Candidate) error
+			}); ok {
+				if err := target.ParkTraps(ctx, []frontier.Candidate{c}); err != nil {
+					return err
+				}
+			}
+			eligible--
+			continue
+		}
+		if errors.Is(err, frontier.ErrDispatchBudget) {
+			reason = "request budget reached"
+			eligible = 0
+			break
+		}
+		if errors.Is(err, frontier.ErrCooling) {
+			cooling++
+			eligible--
+			reason = "host cooldown"
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		lastHost = util.SiteKey(c.Request.Host)
+		if w.Strategy == "adaptive" && step%5 == 4 {
+			w.metrics.IncrCounter([]string{"frontier", "exploration"}, 1)
+		}
+		if c.Discovered > 0 {
+			w.metrics.AddSample([]string{"frontier", "scheduling_latency_ms"}, float32(time.Since(time.Unix(0, c.Discovered)).Milliseconds()))
+		}
+		w.metrics.IncrCounter([]string{"frontier", "published"}, 1)
+		step++
+		if c.Request.Attempt == 0 {
+			repeatedStep++
+		}
+		w.step, w.repeatedStep, w.lastHost = step, repeatedStep, lastHost
+		published++
+		reason = "requests published"
+		remaining--
+	}
+	return nil
+}
+
+func (w *Worker) SetMetricSink(sink metrics.MetricSink) { w.metrics = sink }
+
+func (w *Worker) SetFlow(controller *flow.Controller, p flow.Policy) {
+	w.Flow = controller
+	w.RetryShare = p.RetryShare
+	w.Window = p.CandidateWindow
+	w.BatchSize = p.RefillBatch
+}
+
+func retryTurn(step uint64, share float64) bool {
+	return math.Floor(float64(step+1)*share) > math.Floor(float64(step)*share)
+}
+
+func (w *Worker) selectCandidate(candidates []frontier.Candidate, lastHost string, step, repeatedStep uint64, scores map[string]float64) (int, error) {
+	selector := w.Selector
+	if selector == nil {
+		selector = frontier.Strategy(w.Strategy)
+	}
+	selection := candidates
+	positions := []int{}
+	if w.RetryShare > 0 {
+		retries := retryTurn(step, w.RetryShare)
+		selection, positions = selectCandidateClass(selection, positions, w.Selector != nil, func(c frontier.Candidate) bool {
+			return (c.Request.Attempt > 0) == retries
+		})
+	}
+	if policy, ok := w.Store.(interface{ RepeatedAdmissionShare() int }); ok && policy.RepeatedAdmissionShare() > 0 {
+		share := policy.RepeatedAdmissionShare()
+		chooseRepeated := repetition.Turn(repeatedStep, share)
+		freshOnly := true
+		for _, entry := range selection {
+			if entry.Request.Attempt > 0 || entry.State == "reserved" {
+				freshOnly = false
+				break
+			}
+		}
+		if freshOnly {
+			selection, positions = selectCandidateClass(selection, positions, w.Selector != nil, func(c frontier.Candidate) bool {
+				return c.Repeated == chooseRepeated
+			})
+		}
+	}
+	at := selector.Select(selection, lastHost, step, scores)
+	if at < 0 || at >= len(selection) {
+		return -1, fmt.Errorf("selector returned invalid candidate index %d", at)
+	}
+	if len(positions) > 0 {
+		at = positions[at]
+	}
+
+	return at, nil
+}
+
+func (w *Worker) publish(ctx context.Context) error {
+	if err := w.publishReady(ctx); err != nil {
+		return err
+	}
+	retry := w.refillWasEmpty
+	start := time.Now()
+	err := w.maintainPublication(ctx)
+	if w.Flow != nil {
+		w.Flow.Measure("publisher_maintenance", time.Since(start))
+	}
+	if err != nil {
+		return err
+	}
+	if retry {
+		return w.publishReady(ctx)
+	}
+	return nil
+}
+func (w *Worker) maintainPublication(ctx context.Context) error {
 	if target, ok := w.Store.(interface {
 		MaintainRepeatedRouting(context.Context, int) error
 	}); ok {
@@ -341,222 +647,5 @@ func (w *Worker) publish(ctx context.Context) error {
 	if _, err := w.Store.DrainDiscovery(ctx, w.BatchSize); err != nil {
 		return err
 	}
-	n := w.Output.Len()
-	if n < 0 {
-		return fmt.Errorf("fetch queue unavailable")
-	}
-	remaining := w.LowWater - int(n)
-	dispatchReason := "dispatch capacity blocked"
-	if w.Flow != nil {
-		var window int
-		remaining, _, window, dispatchReason = w.Flow.DispatchBounds(int(n))
-		w.Window = window
-	}
-	if remaining <= 0 {
-		if w.Flow != nil {
-			w.Flow.ReportDispatch(0, 0, 0, 0, false, dispatchReason)
-		}
-		return nil
-	}
-	if w.Flow == nil && remaining > w.BatchSize {
-		remaining = w.BatchSize
-	}
-	var candidates []frontier.Candidate
-	var err error
-	inspected, cooling := 0, 0
-	complete := true
-	if scanner, ok := w.Store.(interface {
-		ScanCandidates(context.Context, string, frontier.ScanCursor, int) (frontier.CandidatePage, error)
-	}); ok {
-		page, e := scanner.ScanCandidates(ctx, w.Strategy, w.scanCursor, w.Window)
-		err = e
-		if err == nil {
-			if target, ok := w.Store.(interface {
-				ParkTraps(context.Context, []frontier.Candidate) error
-			}); ok {
-				if e := target.ParkTraps(ctx, page.Trapped); e != nil {
-					return e
-				}
-			}
-			for _, excluded := range page.Excluded {
-				if e := w.Store.Outcome(message.FetcherResponse{FetcherRequest: excluded.Request, FailureClass: "excluded", Error: "file extension excluded by crawl policy"}); e != nil {
-					return e
-				}
-				if w.Flow != nil {
-					w.Flow.Record(0, false, false, "excluded", 0, 0, 0)
-				}
-			}
-		}
-		candidates = page.Candidates
-		w.scanCursor = page.Cursor
-		inspected = page.Inspected
-		cooling = page.Cooling
-		complete = page.Complete
-	} else {
-		candidates, err = w.Store.Candidates(ctx, w.Strategy, w.lastHost, w.Window)
-		inspected = len(candidates)
-	}
-	if err != nil {
-		return err
-	}
-	filtered := candidates[:0]
-	for _, c := range candidates {
-		if e := w.policy.Check(c.Request.URI); e != nil {
-			if errors.Is(e, protection.ErrBlocked) {
-				continue
-			}
-			return e
-		}
-		filtered = append(filtered, c)
-	}
-	candidates = filtered
-	eligible, published := len(candidates), 0
-	reason := "no pending work"
-	defer func() {
-		if complete || remaining == 0 {
-			w.scanCursor = frontier.ScanCursor{}
-		}
-		if w.Flow != nil {
-			w.Flow.ReportDispatch(inspected, cooling, eligible, published, complete, reason)
-		}
-	}()
-	if !complete {
-		reason = "continuing candidate selection"
-	} else if cooling > 0 {
-		reason = "host cooldown"
-	}
-	var scores map[string]float64
-	if w.Strategy == "adaptive" {
-		scores, err = w.Store.Scores(candidates)
-		if err != nil {
-			return err
-		}
-	}
-	for len(candidates) > 0 && remaining > 0 {
-		selector := w.Selector
-		if selector == nil {
-			selector = frontier.Strategy(w.Strategy)
-		}
-		selection := candidates
-		positions := []int{}
-		if w.RetryShare > 0 {
-			retries := retryTurn(w.step, w.RetryShare)
-			subset := []frontier.Candidate{}
-			for i, c := range candidates {
-				if (c.Request.Attempt > 0) == retries {
-					subset = append(subset, c)
-					positions = append(positions, i)
-				}
-			}
-			if len(subset) > 0 {
-				selection = subset
-			}
-		}
-		if policy, ok := w.Store.(interface{ RepeatedAdmissionShare() int }); ok && policy.RepeatedAdmissionShare() > 0 {
-			share := policy.RepeatedAdmissionShare()
-			chooseRepeated := repetition.Turn(w.repeatedStep, share)
-			freshOnly := true
-			for _, entry := range selection {
-				if entry.Request.Attempt > 0 || entry.State == "reserved" {
-					freshOnly = false
-					break
-				}
-			}
-			if freshOnly {
-				subset := []frontier.Candidate{}
-				mapped := []int{}
-				for i, entry := range selection {
-					if entry.Repeated == chooseRepeated {
-						subset = append(subset, entry)
-						p := i
-						if len(positions) > 0 {
-							p = positions[i]
-						}
-						mapped = append(mapped, p)
-					}
-				}
-				if len(subset) > 0 {
-					selection = subset
-					positions = mapped
-				}
-			}
-		}
-		at := selector.Select(selection, w.lastHost, w.step, scores)
-		if at < 0 || at >= len(selection) {
-			return fmt.Errorf("selector returned invalid candidate index %d", at)
-		}
-		if len(positions) > 0 {
-			at = positions[at]
-		}
-
-		c := candidates[at]
-		freshRepeatedTurn := c.Request.Attempt == 0
-		candidates = append(candidates[:at], candidates[at+1:]...)
-		c, err = w.Store.Reserve(ctx, c)
-		if errors.Is(err, frontier.ErrTrapExcluded) {
-			if target, ok := w.Store.(interface {
-				ParkTraps(context.Context, []frontier.Candidate) error
-			}); ok {
-				if err := target.ParkTraps(ctx, []frontier.Candidate{c}); err != nil {
-					return err
-				}
-			}
-			eligible--
-			continue
-		}
-		if errors.Is(err, frontier.ErrDispatchBudget) {
-			reason = "request budget reached"
-			eligible = 0
-			break
-		}
-		if errors.Is(err, frontier.ErrCooling) {
-			cooling++
-			eligible--
-			reason = "host cooldown"
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		c.Request.QueuedAt = time.Now().UnixNano()
-		body, err := json.Marshal(c.Request)
-		if err != nil {
-			return err
-		}
-		if err := queue.PutContext(ctx, w.Output, types.Message{ID: string(c.Request.RequestID), MessageType: types.FetcherRequestType, Message: body}, 0); err != nil {
-			return err
-		}
-		if err := w.Store.Published(c); err != nil {
-			return err
-		}
-		w.lastHost = util.SiteKey(c.Request.Host)
-		if w.Strategy == "adaptive" && w.step%5 == 4 {
-			w.metrics.IncrCounter([]string{"frontier", "exploration"}, 1)
-		}
-		if c.Discovered > 0 {
-			w.metrics.AddSample([]string{"frontier", "scheduling_latency_ms"}, float32(time.Since(time.Unix(0, c.Discovered)).Milliseconds()))
-		}
-		w.metrics.IncrCounter([]string{"frontier", "published"}, 1)
-		w.step++
-		if freshRepeatedTurn {
-			w.repeatedStep++
-		}
-		published++
-		reason = "requests published"
-		remaining--
-	}
 	return nil
-}
-
-func (w *Worker) SetMetricSink(sink metrics.MetricSink) { w.metrics = sink }
-
-func (w *Worker) SetFlow(controller *flow.Controller, p flow.Policy) {
-	w.Flow = controller
-	w.RetryShare = p.RetryShare
-	w.Window = p.CandidateWindow
-	w.BatchSize = p.RefillBatch
-}
-
-func retryTurn(step uint64, share float64) bool {
-	return math.Floor(float64(step+1)*share) > math.Floor(float64(step)*share)
 }

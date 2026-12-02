@@ -119,6 +119,9 @@ func CreateWorker(wc config.Worker, preparedApp *preparedApplication) {
 	if target, ok := w.(interface{ SetProtection(*protection.Policy) }); ok {
 		target.SetProtection(preparedApp.app.Config.HTTPClient.Protection)
 	}
+	if target, ok := w.(interface{ SetPublisherAdmission(bool) }); ok {
+		target.SetPublisherAdmission(publisherOwnsAdmission(preparedApp.app, wc))
+	}
 	if target, ok := w.(interface {
 		SetContentPolicy(bool, *repetition.Settings, ...string)
 	}); ok {
@@ -154,6 +157,12 @@ func CreateWorker(wc config.Worker, preparedApp *preparedApplication) {
 	}
 	if wc.Type == "http_fetcher" && preparedApp.flow != nil {
 		if gate, ok := inboxGate(preparedApp.resources[wc.Inbox]); ok {
+			if native, ok := gate.(interface {
+				SetOriginAdmission(*flow.Controller, int, int, int)
+			}); ok {
+				p := preparedApp.app.Config.Fetch
+				native.SetOriginAdmission(preparedApp.flow, preparedApp.app.Config.HTTPClient.PerOriginConcurrency, p.CandidateWindow, p.QueueHardLimit)
+			}
 			gate.SetDispatchGate(preparedApp.flow.Acquire)
 		} else {
 			panic("fetch execution limits require a queue supporting pre-lease admission")

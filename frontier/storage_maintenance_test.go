@@ -71,7 +71,9 @@ func TestReclamationKeepsCompleteLogicalSnapshot(t *testing.T) {
 	require.Eventually(t, func() bool {
 		require.NoError(t, s.Reclaim(context.Background()))
 		return s.ReclamationStats().Files > 1
-	}, 3*time.Second, 100*time.Millisecond)
+		// The work budget is checked between atomic file rewrites. Race-enabled
+		// package suites can contend for disk/CPU beyond a three-second wall clock.
+	}, time.Duration(p.Reclamation.Budget)+time.Second, 100*time.Millisecond)
 	var after bytes.Buffer
 	b, e := s.Audit(context.Background(), &after, nil)
 	require.NoError(t, e)

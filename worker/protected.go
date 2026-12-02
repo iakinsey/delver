@@ -97,6 +97,12 @@ func (w *ProtectedWorker) OnMessageContext(ctx context.Context, m types.Message)
 	return out, err
 }
 func (w *ProtectedWorker) OnComplete() { w.Worker.OnComplete() }
+func (w *ProtectedWorker) Wakeup() <-chan struct{} {
+	if source, ok := w.Worker.(interface{ Wakeup() <-chan struct{} }); ok {
+		return source.Wakeup()
+	}
+	return nil
+}
 func (w *ProtectedWorker) OnCommit(m types.Message) error {
 	if c, ok := w.Worker.(MessageCommitter); ok {
 		return c.OnCommit(m)

@@ -83,6 +83,12 @@ func (p *preparedApplication) pressure() flow.Pressure {
 			continue
 		}
 		seen[worker.Inbox] = true
+		if metrics := pressure.ResourceMetrics[worker.Inbox]; metrics != nil {
+			if ready, native := metrics["admission_ready"]; native {
+				pressure.FetchPending += ready
+				continue
+			}
+		}
 		if q, ok := p.resources[worker.Inbox].(interface {
 			Counts() (map[string]int64, error)
 		}); ok {

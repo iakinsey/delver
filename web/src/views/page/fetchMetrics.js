@@ -41,7 +41,8 @@ export function FetchMetrics({ data, frontier }) {
         <p>
           Selection: {data.dispatch.reason} · Inspected:{" "}
           {number(data.dispatch.inspected)} · Cooling:{" "}
-          {number(data.dispatch.cooling)} · Eligible:{" "}
+          {number(data.dispatch.cooling)} · Host deferred:{" "}
+          {number(data.dispatch.host_deferred)} · Eligible:{" "}
           {number(data.dispatch.eligible)} · Published:{" "}
           {number(data.dispatch.published)}
         </p>

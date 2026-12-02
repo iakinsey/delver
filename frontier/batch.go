@@ -9,6 +9,9 @@ import (
 // that all rows fit one Badger transaction. Each row remains atomic; oversized
 // transactions roll back and retry smaller chunks without dropping work.
 func (s *Store) updateBounded(limit int, fn func(*badger.Txn, int) (int, error)) (int, error) {
+	return s.updateBoundedAfterCommit(limit, fn, nil)
+}
+func (s *Store) updateBoundedAfterCommit(limit int, fn func(*badger.Txn, int) (int, error), committed func(int)) (int, error) {
 	total, batch := 0, limit
 	for total < limit {
 		target := batch
@@ -23,6 +26,9 @@ func (s *Store) updateBounded(limit int, fn func(*badger.Txn, int) (int, error))
 		}
 		if err != nil {
 			return total, err
+		}
+		if committed != nil {
+			committed(count)
 		}
 		total += count
 		if count < target {

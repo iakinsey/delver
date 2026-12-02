@@ -13,18 +13,21 @@ type timerQueue struct {
 	startOnce  sync.Once
 	stopOnce   sync.Once
 	delay      time.Duration
+	wakeup     func() <-chan struct{}
 	channel    chan types.Message
 	terminate  chan bool
 	terminated chan bool
 }
 
 type TimerQueueParams struct {
-	Delay time.Duration `json:"delay"`
+	Delay  time.Duration          `json:"delay"`
+	Wakeup func() <-chan struct{} `json:"-"`
 }
 
 func NewTimerQueue(params TimerQueueParams) Queue {
 	return &timerQueue{
 		delay:      params.Delay,
+		wakeup:     params.Wakeup,
 		channel:    make(chan types.Message),
 		terminate:  make(chan bool),
 		terminated: make(chan bool),
@@ -39,17 +42,29 @@ func (s *timerQueue) Start() error {
 
 func (s *timerQueue) perform() {
 	defer close(s.terminated)
+	changed := s.changes()
 	s.notify()
 
 	for {
 		select {
 		case <-time.After(s.delay):
-			s.notify()
+		case <-changed:
 		case <-s.terminate:
 
 			return
 		}
+		// Capture before sending: capacity released while the worker is busy
+		// must remain observable after it accepts this notification.
+		changed = s.changes()
+		s.notify()
 	}
+}
+
+func (s *timerQueue) changes() <-chan struct{} {
+	if s.wakeup != nil {
+		return s.wakeup()
+	}
+	return nil
 }
 
 func (s *timerQueue) notify() {

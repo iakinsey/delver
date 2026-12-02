@@ -493,47 +493,75 @@ func TestWorkspaceLegacyImportPreservesSavedPipelineAndPausedState(t *testing.T)
 }
 
 func TestWorkspaceContinuesPreservedDiscoveriesAfterRequestLimit(t *testing.T) {
-	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/robots.txt" {
-			fmt.Fprint(w, "User-agent: *\nAllow: /\n")
-			return
-		}
-		w.Header().Set("Content-Type", "text/html")
-		if r.URL.Path == "/" {
-			fmt.Fprint(w, `<title>Root</title><a href="/one">One</a><a href="/two">Two</a>`)
-		} else {
-			fmt.Fprintf(w, "<title>%s</title>", r.URL.Path)
-		}
-	}))
-	defer site.Close()
-	w, err := NewWorkspace(context.Background(), Options{DataDirectory: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	d := DefaultCrawlDefinition()
-	d.Name = "Continue"
-	d.Seeds = []string{site.URL + "/"}
-	d.Termination.MaxRequests = 1
-	r := createWorkspaceCrawl(t, w, d)
-	startWorkspaceCrawl(t, w, r)
-	id := r["id"].(string)
-	stopped := waitWorkspace(t, w, id, func(v map[string]interface{}) bool { return latestRun(v)["state"] == "completed" })
-	originalRun := latestRun(stopped)["id"]
-	summary := latestRun(stopped)["summary"].(map[string]interface{})["frontier"].(map[string]interface{})
-	if summary["pending_and_active"].(float64) != 2 {
-		t.Fatal(summary)
-	}
-	workspaceCall(t, w, "continue_run", map[string]interface{}{"crawl_id": id, "revision": stopped["revision"], "id": "continue-owned-work"})
-	finished := waitWorkspace(t, w, id, func(v map[string]interface{}) bool {
-		return latestRun(v)["continued"] == float64(1) && latestRun(v)["state"] == "completed"
-	})
-	if latestRun(finished)["id"] != originalRun {
-		t.Fatal("continuation replaced the run instead of preserving its queue")
-	}
-	summary = latestRun(finished)["summary"].(map[string]interface{})["frontier"].(map[string]interface{})
-	if summary["pending_and_active"].(float64) != 0 || summary["dispatched"].(float64) != 3 {
-		t.Fatal(summary)
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%v", restart), func(t *testing.T) {
+			var hitsMu sync.Mutex
+			hits := map[string]int{}
+			site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/robots.txt" {
+					fmt.Fprint(w, "User-agent: *\nAllow: /\n")
+					return
+				}
+				hitsMu.Lock()
+				hits[r.URL.Path]++
+				hitsMu.Unlock()
+				w.Header().Set("Content-Type", "text/html")
+				if r.URL.Path == "/" {
+					fmt.Fprint(w, `<title>Root</title><a href="/one">One</a><a href="/two">Two</a>`)
+				} else {
+					fmt.Fprintf(w, "<title>%s</title>", r.URL.Path)
+				}
+			}))
+			defer site.Close()
+			options := Options{DataDirectory: t.TempDir()}
+			w, err := NewWorkspace(context.Background(), options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { w.Close() }()
+			d := DefaultCrawlDefinition()
+			d.Name = "Continue"
+			d.Seeds = []string{site.URL + "/"}
+			d.Termination.MaxRequests = 1
+			r := createWorkspaceCrawl(t, w, d)
+			startWorkspaceCrawl(t, w, r)
+			id := r["id"].(string)
+			completed := func(v map[string]interface{}) bool { return latestRun(v)["state"] == "completed" }
+			stopped := waitWorkspace(t, w, id, completed)
+			originalRun := latestRun(stopped)["id"]
+			summary := latestRun(stopped)["summary"].(map[string]interface{})["frontier"].(map[string]interface{})
+			// Admission timing is not ownership: both frontier rows and durable staging
+			// preserve discoveries. Interrupted admission can temporarily retain both.
+			if summary["pending_and_active"].(float64)+summary["deferred_discoveries"].(float64) < 2 {
+				t.Fatal(summary)
+			}
+			if restart {
+				if err := w.Close(); err != nil {
+					t.Fatal(err)
+				}
+				w, err = NewWorkspace(context.Background(), options)
+				if err != nil {
+					t.Fatal(err)
+				}
+				stopped = waitWorkspace(t, w, id, completed)
+			}
+			workspaceCall(t, w, "continue_run", map[string]interface{}{"crawl_id": id, "revision": stopped["revision"], "id": "continue-owned-work"})
+			finished := waitWorkspace(t, w, id, func(v map[string]interface{}) bool {
+				return latestRun(v)["continued"] == float64(1) && latestRun(v)["state"] == "completed"
+			})
+			if latestRun(finished)["id"] != originalRun {
+				t.Fatal("continuation replaced the run instead of preserving its queue")
+			}
+			summary = latestRun(finished)["summary"].(map[string]interface{})["frontier"].(map[string]interface{})
+			if summary["pending_and_active"].(float64) != 0 || summary["deferred_discoveries"].(float64) != 0 || summary["dispatched"].(float64) != 3 {
+				t.Fatal(summary)
+			}
+			hitsMu.Lock()
+			defer hitsMu.Unlock()
+			if len(hits) != 3 || hits["/"] != 1 || hits["/one"] != 1 || hits["/two"] != 1 {
+				t.Fatalf("continuation lost or repeated a fetch: %v", hits)
+			}
+		})
 	}
 }
 

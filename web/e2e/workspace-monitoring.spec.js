@@ -48,7 +48,15 @@ for (const requestLimit of [false, true])
         expect(await progress(page, "Processed")).toBeGreaterThan(0);
         if (requestLimit && !timeLimit) {
           expect(await progress(page, "Processed")).toBe(1);
-          expect(await progress(page, "Frontier backlog")).toBeGreaterThan(0);
+          await page.reload();
+          await expect(page.locator(".crawl-state")).toHaveText("completed");
+          expect(
+            (await progress(page, "Frontier backlog")) +
+              (await progress(page, "Deferred discoveries")),
+          ).toBeGreaterThan(0);
+          const originalRun = (
+            await api(request, "detail", { crawl_id: record.id })
+          ).runs.at(-1).id;
           await page
             .getByRole("button", {
               name: "Drain",
@@ -62,6 +70,11 @@ for (const requestLimit of [false, true])
             .poll(() => progress(page, "Processed"), { timeout: 15000 })
             .toBe(2);
           expect(await progress(page, "Frontier backlog")).toBe(0);
+          expect(await progress(page, "Deferred discoveries")).toBe(0);
+          expect(
+            (await api(request, "detail", { crawl_id: record.id })).runs.at(-1)
+              .id,
+          ).toBe(originalRun);
         }
         await page.reload();
         await expect(page.locator(".crawl-state")).toHaveText("completed");

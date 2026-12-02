@@ -243,9 +243,24 @@ func (s *Store) DrainDiscovery(ctx context.Context, limit int) (int, error) {
 	last := ""
 	attempted := [2]discoveryEntry{}
 	var batched map[string]bool
+	batchEnd := 0
 	for at, e := range entries {
-		if at%128 == 0 {
+		if at >= batchEnd {
 			end := min(len(entries), at+128)
+			// Known-path updates consume no slot. Fit only new URLs to the
+			// available headroom so partial windows keep their batch fast path.
+			slots := available
+			for i := at; i < end; i++ {
+				if known[entries[i].request.URI] {
+					continue
+				}
+				if slots <= 0 {
+					end = i
+					break
+				}
+				slots--
+			}
+			batchEnd = end
 			batched, err = s.batchAdmissions(ctx, entries[at:end], hosts, available, known)
 			if err != nil {
 				return consumed, err
