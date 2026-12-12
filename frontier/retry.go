@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"github.com/dgraph-io/badger/v3"
 	"github.com/iakinsey/delver/flow"
-	"github.com/iakinsey/delver/types"
 	"github.com/iakinsey/delver/types/message"
 	"time"
 )
@@ -49,7 +48,7 @@ func (s *Store) scheduleRetry(tx *badger.Txn, c *Candidate, r message.FetcherRes
 	if p == nil {
 		return false, nil
 	}
-	if r.Retryable {
+	if r.Retryable && r.FailureClass != "storage" {
 		var failures int
 		if err := read(tx, "failures/"+c.Request.Host, &failures); err != nil && err != badger.ErrKeyNotFound {
 			return false, err
@@ -60,7 +59,7 @@ func (s *Store) scheduleRetry(tx *badger.Txn, c *Candidate, r message.FetcherRes
 		}
 		if failures >= p.FailureThreshold {
 			delay := backoff(p.HostCooldown.Value(), p.HostCooldownMax.Value(), failures-p.FailureThreshold)
-			if err := writeTTL(tx, "cool/"+c.Request.Host, time.Now().Add(delay).UnixNano(), delay+time.Second); err != nil {
+			if err := s.writeOriginCooldown(tx, c.Request.Host, s.clockNow().Add(delay).UnixNano(), delay+time.Second); err != nil {
 				return false, err
 			}
 			if err := increment(tx, "meta/host_cooldowns", 1); err != nil {
@@ -71,7 +70,7 @@ func (s *Store) scheduleRetry(tx *badger.Txn, c *Candidate, r message.FetcherRes
 		if err := tx.Delete([]byte("failures/" + c.Request.Host)); err != nil {
 			return false, err
 		}
-		if err := tx.Delete([]byte("cool/" + c.Request.Host)); err != nil {
+		if err := s.clearOriginCooldown(tx, c.Request.Host); err != nil {
 			return false, err
 		}
 	}
@@ -86,9 +85,9 @@ func (s *Store) scheduleRetry(tx *badger.Txn, c *Candidate, r message.FetcherRes
 		delay = time.Duration(r.RetryAfterMS) * time.Millisecond
 	}
 	c.State = "retry_wait"
-	c.NextAttempt = time.Now().Add(delay).UnixNano()
+	c.NextAttempt = s.clockNow().Add(delay).UnixNano()
 	c.LastFailure = r.FailureClass
-	if err := schedule(tx, *c, true); err != nil {
+	if err := s.schedule(tx, *c, true); err != nil {
 		return false, err
 	}
 	if err := tx.Delete([]byte(index(*c))); err != nil {
@@ -103,9 +102,19 @@ func (s *Store) scheduleRetry(tx *badger.Txn, c *Candidate, r message.FetcherRes
 	if err := increment(tx, "meta/retries_scheduled", 1); err != nil {
 		return false, err
 	}
-	return true, write(tx, "u/"+c.Request.URI, *c)
+	return true, s.writeCandidate(tx, *c)
 }
 func (s *Store) DrainRetries(ctx context.Context, limit int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var pending int64
+	if err := s.boundedReadView(func(tx *badger.Txn) error { return repeatedRead(tx, "meta/retry_pending", &pending) }); err != nil {
+		return err
+	}
+	if pending == 0 {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.updateBounded(limit, func(tx *badger.Txn, batch int) (int, error) {
@@ -121,7 +130,7 @@ func (s *Store) DrainRetries(ctx context.Context, limit int) error {
 			if _, err := fmt.Sscanf(key, "retry/%d/", &due); err != nil {
 				return 0, err
 			}
-			if due > time.Now().UnixNano() {
+			if due > s.clockNow().UnixNano() {
 				break
 			}
 			var uri string
@@ -129,22 +138,22 @@ func (s *Store) DrainRetries(ctx context.Context, limit int) error {
 				return 0, err
 			}
 			var c Candidate
-			if err := read(tx, "u/"+uri, &c); err != nil {
+			if err := s.readCandidate(tx, uri, &c); err != nil {
 				return 0, err
 			}
 			if c.State == "retry_wait" && c.NextAttempt == due {
 				c.State = "pending"
 				c.NextAttempt = 0
 				c.Request.Attempt++
-				c.Request.RequestID = types.NewV4()
-				c.Request.FrontierGeneration = types.NewV4()
-				if err := write(tx, "u/"+uri, c); err != nil {
+				c.Request.RequestID = s.nextRequestID()
+				c.Request.FrontierGeneration = s.nextRequestID()
+				if err := s.writeCandidate(tx, c); err != nil {
 					return 0, err
 				}
 				if err := write(tx, index(c), uri); err != nil {
 					return 0, err
 				}
-				if err := schedule(tx, c, false); err != nil {
+				if err := s.schedule(tx, c, false); err != nil {
 					return 0, err
 				}
 				if err := increment(tx, "meta/retry_pending", -1); err != nil {

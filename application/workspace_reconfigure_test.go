@@ -369,3 +369,19 @@ func TestRunStorageAllowsOpaqueCustomParameters(t *testing.T) {
 		require.NoError(t, validateExistingStorage(app, app))
 	}
 }
+
+func TestRunStoragePreservesNativeAndRecoveryResources(t *testing.T) {
+	for _, kind := range []string{"origin_frontier", "origin_backlog", "origin_frontier_archive"} {
+		t.Run(kind, func(t *testing.T) {
+			previous := config.Application{Resources: []config.Resource{{Name: "owned", Type: kind, Parameters: json.RawMessage(`{"path":"/owned/frontier","opaque":9007199254740993}`)}}}
+			require.NoError(t, validateExistingStorage(previous, previous))
+			require.ErrorContains(t, validateExistingStorage(previous, config.Application{}), "cannot remove stateful resource")
+			next := config.Application{Resources: []config.Resource{{Name: "owned", Type: kind, Parameters: json.RawMessage(`{"path":"/other/frontier","opaque":9007199254740995}`)}}}
+			require.ErrorContains(t, validateExistingStorage(previous, next), "cannot change storage identity")
+			bound, err := bindExistingStorage(next, previous)
+			require.NoError(t, err)
+			require.NoError(t, validateExistingStorage(previous, bound))
+			require.JSONEq(t, `{"path":"/owned/frontier","opaque":9007199254740995}`, string(bound.Resources[0].Parameters))
+		})
+	}
+}

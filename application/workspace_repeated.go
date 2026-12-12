@@ -12,6 +12,21 @@ import (
 // The caller owns slot.mu. A live store is borrowed under the existing storage
 // lock; historical runs open their existing frontier, never a new crawl.
 func (w *Workspace) withRepeatedStore(ctx context.Context, r *CrawlRecord, slot *crawlSlot, runID string, fn func(*frontier.Store, *report.Store, CrawlRun) error) error {
+	return w.withFrontierStore(ctx, r, slot, runID, func(store *frontier.Store, run CrawlRun, path string) error {
+		_, statErr := os.Stat(path)
+		ledger, err := report.Open(path, os.IsNotExist(statErr))
+		if err != nil {
+			return err
+		}
+		defer ledger.Close()
+		ledger.SetProtection(w.protection)
+		return fn(store, ledger, run)
+	})
+}
+
+// The caller owns slot.mu. A live frontier is borrowed under the existing
+// resource lifetime lock; no report database is required for frontier maintenance.
+func (w *Workspace) withFrontierStore(ctx context.Context, r *CrawlRecord, slot *crawlSlot, runID string, fn func(*frontier.Store, CrawlRun, string) error) error {
 	w.mu.Lock()
 	var selected *CrawlRun
 	if w.records[r.ID] != r || r.Deletion != nil {
@@ -72,14 +87,7 @@ func (w *Workspace) withRepeatedStore(ctx context.Context, r *CrawlRecord, slot 
 	if store == nil {
 		return fmt.Errorf("crawl has no supported frontier")
 	}
-	_, statErr := os.Stat(path)
-	ledger, err := report.Open(path, os.IsNotExist(statErr))
-	if err != nil {
-		return err
-	}
-	defer ledger.Close()
-	ledger.SetProtection(w.protection)
-	return fn(store, ledger, *selected)
+	return fn(store, *selected, path)
 }
 
 type repeatedRequest struct {
@@ -137,6 +145,25 @@ func (w *Workspace) handleRepeated(ctx context.Context, r *CrawlRecord, slot *cr
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
 	var out interface{}
+	handled, nativeErr := w.withOriginFrontier(ctx, r, slot, req.RunID, func(resource interface{}, _ CrawlRun) error {
+		inspector, ok := resource.(interface {
+			RepeatedPages(context.Context, string, string, int) (frontier.RepeatedView, error)
+			RepeatedMembers(context.Context, string, string, string, int) (frontier.RepeatedMembers, error)
+		})
+		if !ok {
+			return fmt.Errorf("native frontier does not declare family inspection support")
+		}
+		var err error
+		if action == "repeated_members" {
+			out, err = inspector.RepeatedMembers(ctx, req.Family, req.Query, req.After, req.Limit)
+		} else {
+			out, err = inspector.RepeatedPages(ctx, req.Query, req.After, req.Limit)
+		}
+		return err
+	})
+	if handled {
+		return out, nativeErr
+	}
 	err := w.withRepeatedStore(ctx, r, slot, req.RunID, func(store *frontier.Store, ledger *report.Store, _ CrawlRun) error {
 		if action == "repeated_members" {
 			v, err := store.RepeatedMembers(ctx, req.Family, req.Query, req.After, req.Limit)
@@ -162,6 +189,58 @@ func (w *Workspace) executeRepeatedOverride(ctx context.Context, r *CrawlRecord,
 		}
 		done := false
 		slot.mu.Lock()
+		handled, nativeErr := w.withOriginFrontier(ctx, r, slot, req.RunID, func(resource interface{}, _ CrawlRun) error {
+			native, ok := resource.(interface {
+				SetFamilyExempt(context.Context, string, bool) error
+				ReclassifyRepeatedFamilyPage(context.Context, string, bool, int64) (int64, int, int, bool, error)
+				ProjectReports(context.Context) (uint64, error)
+			})
+			if !ok {
+				return fmt.Errorf("native frontier does not declare family override routing support")
+			}
+			if err := native.SetFamilyExempt(ctx, req.Family, req.Exempt); err != nil {
+				return err
+			}
+			w.mu.Lock()
+			progress := make(map[string]int64, len(op.Progress)+4)
+			for key, value := range op.Progress {
+				progress[key] = value
+			}
+			w.mu.Unlock()
+			if progress["routing_complete"] == 0 {
+				next, scanned, changed, complete, err := native.ReclassifyRepeatedFamilyPage(ctx, req.Family, req.Exempt, progress["routing_cursor"])
+				if err != nil {
+					return err
+				}
+				progress["routing_cursor"] = next
+				progress["records_scanned"] += int64(scanned)
+				progress["records_reclassified"] += int64(changed)
+				if complete {
+					progress["routing_complete"] = 1
+				}
+			}
+			debt, err := native.ProjectReports(ctx)
+			if err != nil {
+				return err
+			}
+			progress["projection_pending"] = int64(debt)
+			done = progress["routing_complete"] == 1 && debt == 0
+			w.mu.Lock()
+			op.Progress = progress
+			err = w.saveLocked()
+			w.mu.Unlock()
+			return err
+		})
+		if handled {
+			slot.mu.Unlock()
+			if nativeErr != nil {
+				return nativeErr
+			}
+			if done {
+				return nil
+			}
+			continue
+		}
 		err := w.withRepeatedStore(ctx, r, slot, req.RunID, func(store *frontier.Store, ledger *report.Store, _ CrawlRun) error {
 			if err := store.SetFamilyExempt(ctx, req.Family, req.Exempt); err != nil {
 				return err

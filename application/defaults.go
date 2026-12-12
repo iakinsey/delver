@@ -10,11 +10,14 @@ import (
 
 // Options configures application-level storage and listeners without a pipeline file.
 type Options struct {
-	StartupTimeout time.Duration
-	initial        *config.Application
-	DataDirectory  string
-	ImportPath     string
-	Address        string
+	// MaintenanceOnly acquires workspace ownership without opening crawl
+	// runtimes or physical cleanup jobs. Saved desired states are unchanged.
+	MaintenanceOnly bool
+	StartupTimeout  time.Duration
+	initial         *config.Application
+	DataDirectory   string
+	ImportPath      string
+	Address         string
 }
 
 // DefaultApplication constructs a valid empty workspace. It performs no I/O and

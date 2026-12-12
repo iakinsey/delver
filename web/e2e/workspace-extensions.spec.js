@@ -76,7 +76,7 @@ for (const [index, [input, extensions]] of formats.entries()) {
         for (const extension of extensions)
           expect(row.path.toLowerCase().endsWith(extension)).toBe(false);
       record = await api(request, "detail", { crawl_id: record.id });
-      expect(record.runs.at(-1).summary.frontier.failed_fetches).toBe(0);
+      expect(record.runs.at(-1).summary.fetch.totals.failures).toBe(0);
       // Clear through browser controls and run the same retained frontier.
       const runID = record.runs.at(-1).id;
       await page.getByRole("button", { name: "Edit", exact: true }).click();

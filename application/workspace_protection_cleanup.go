@@ -166,7 +166,10 @@ func (w *Workspace) recordProtectionCleanupError(pending []protection.Incident, 
 			continue
 		}
 		incident.State, incident.Error = "failed", err.Error()
-		if errors.Is(err, context.Canceled) || errors.Is(err, protection.ErrCancelled) || w.ctx.Err() != nil {
+		// A newer protection revision invalidates an old rewrite, but its
+		// captured cleanup targets remain valid. Retry through the existing
+		// pending loop instead of leaving a permanently failed source prefix.
+		if errors.Is(err, context.Canceled) || errors.Is(err, protection.ErrCancelled) || errors.Is(err, protection.ErrChanged) || w.ctx.Err() != nil {
 			incident.State, incident.Error = "pending", ""
 		}
 		_ = w.protection.SetIncident(incident)

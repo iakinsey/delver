@@ -50,7 +50,7 @@ func (s *Store) ensureSiteIndexes() error {
 							return e
 						}
 						var c Candidate
-						if e := read(tx, "u/"+uri, &c); e != nil {
+						if e := s.readCandidate(tx, uri, &c); e != nil {
 							return e
 						}
 						keys := schedulingKeys(c)

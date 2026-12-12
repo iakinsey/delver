@@ -224,6 +224,21 @@ func TestQueuedAuditCancellationDetachesHTTPConsumer(t *testing.T) {
 		}
 		return false
 	}, 3*time.Second, 10*time.Millisecond)
+	options := w.options
+	require.NoError(t, w.Close())
+	restored, err := NewWorkspace(context.Background(), options)
+	require.NoError(t, err, "a cancellation written by the operation runner must survive restart")
+	defer restored.Close()
+	require.Equal(t, rid, restored.records[cid].Runs[0].ID)
+	found := false
+	for _, op := range restored.records[cid].Operations {
+		if op.ID == "cancel-audit" {
+			found = true
+			require.Equal(t, "cancelled", op.State)
+			require.True(t, op.CancelRequested)
+		}
+	}
+	require.True(t, found)
 }
 
 func TestReassessmentAndConversionCoverEveryJSONLSink(t *testing.T) {

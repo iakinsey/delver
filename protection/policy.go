@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -78,6 +77,7 @@ var ErrCancelled = errors.New("protection cleanup cancelled")
 
 type Policy struct {
 	recoveryDigest              atomic.Value
+	destinationMemo             atomic.Pointer[destinationDigestMemo]
 	purgeCancels                map[string]context.CancelFunc
 	writeSequence               uint64
 	writes                      map[uint64]struct{}
@@ -221,15 +221,23 @@ func (p *Policy) matchLocked(raw string) []string {
 	return matchIndex(raw, &policyIndex{p.domains, p.urls, p.quarantines, p.storeError != nil})
 }
 func matchIndex(raw string, index *policyIndex) []string {
-	normal, e := NormalizeDestination(raw)
+	u, e := normalizedLocation(raw, true)
 	if e != nil {
 		return []string{"invalid URL"}
 	}
-	u, _ := url.Parse(normal)
+	return matchLocation(u, index)
+}
+
+// The caller has already validated and normalized this destination. Sharing
+// lookup avoids reparsing it solely to reuse the same policy semantics.
+func matchLocation(u *url.URL, index *policyIndex) []string {
 	if id := index.quarantines[site.Key(u.Hostname())]; id != "" {
 		return []string{id}
 	}
-	matches := append([]string{}, index.urls[normal]...)
+	matches := []string{}
+	if len(index.urls) > 0 {
+		matches = append(matches, index.urls[u.String()]...)
+	}
 	for h := u.Hostname(); h != ""; {
 		matches = append(matches, index.domains[h]...)
 		at := strings.IndexByte(h, '.')
@@ -263,38 +271,115 @@ func (p *Policy) Check(raw string) error {
 	return nil
 }
 
+// CheckOrigin checks only domain blocks and quarantines. A blocked URL (even
+// an origin's root page) must never exclude other URLs at that origin.
+func (p *Policy) CheckOrigin(raw string) error {
+	if p == nil {
+		return nil
+	}
+	index := p.current.Load()
+	if index == nil || index.unavailable {
+		return ErrUnavailable
+	}
+	domains := *index
+	domains.urls = nil
+	if len(matchIndex(raw, &domains)) > 0 {
+		return ErrBlocked
+	}
+	return nil
+}
+
 // Guard admits a write before it starts and tracks its completion. Policy
 // activation can cancel requests immediately without waiting for a slow sink.
 // Cleanup waits for all writes admitted before its fence before deleting data.
 func (p *Policy) Guard(raw string, fn func() error) error { return p.GuardMany([]string{raw}, fn) }
 func (p *Policy) GuardMany(uris []string, fn func() error) error {
+	return p.guardMany(uris, false, fn)
+}
+
+// GuardOrigin protects origin-level metadata against domain blocks/quarantines.
+// A URL-scoped block must not prevent maintenance of the origin's other URLs.
+// HTTP requests and URL-bearing results must continue using Guard/GuardMany.
+func (p *Policy) GuardOrigin(origin string, fn func() error) error {
+	return p.guardMany([]string{origin}, true, fn)
+}
+
+func (p *Policy) guardMany(uris []string, originOnly bool, fn func() error) error {
 	if p == nil {
 		return fn()
 	}
-	p.mu.Lock()
-	if p.storeError != nil {
-		p.mu.Unlock()
-		return ErrUnavailable
-	}
-	for _, raw := range uris {
-		if raw != "" && len(p.matchLocked(raw)) > 0 {
-			p.mu.Unlock()
-			return ErrBlocked
+	// Match immutable policy snapshots outside the write-registration lock.
+	// Activation and write admission still serialize at registerWrite: a stale
+	// snapshot can never authorize a write or return an obsolete block result.
+	refs := uris
+	if len(uris) > 8 {
+		refs = make([]string, 0, len(uris))
+		checked := make(map[string]struct{}, min(len(uris), 1024))
+		for _, raw := range uris {
+			if _, duplicate := checked[raw]; duplicate {
+				continue
+			}
+			if len(checked) < 1024 {
+				checked[raw] = struct{}{}
+			}
+			refs = append(refs, raw)
 		}
+	}
+	var id uint64
+	for {
+		index := p.current.Load()
+		blocked := false
+		if index != nil && !index.unavailable {
+			matching := index
+			if originOnly {
+				domains := *index
+				domains.urls = nil
+				matching = &domains
+			}
+			for _, raw := range refs {
+				if raw != "" && len(matchIndex(raw, matching)) > 0 {
+					blocked = true
+					break
+				}
+			}
+		}
+		var err error
+		id, err = p.registerWrite(index, blocked)
+		if errors.Is(err, ErrChanged) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		break
+	}
+	defer p.releaseRegisteredWrite(id)
+	return fn()
+}
+
+// registerWrite is the linearization point shared with policy activation.
+// No matching or I/O occurs while holding this lock.
+func (p *Policy) registerWrite(index *policyIndex, blocked bool) (uint64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.storeError != nil {
+		return 0, ErrUnavailable
+	}
+	if p.current.Load() != index {
+		return 0, ErrChanged
+	}
+	if index == nil || index.unavailable {
+		return 0, ErrUnavailable
+	}
+	if blocked {
+		return 0, ErrBlocked
 	}
 	p.writeSequence++
 	id := p.writeSequence
 	p.writes[id] = struct{}{}
-	p.mu.Unlock()
-	defer func() {
-		p.mu.Lock()
-		delete(p.writes, id)
-		close(p.writesChanged)
-		p.writesChanged = make(chan struct{})
-		p.mu.Unlock()
-	}()
-	return fn()
+	return id, nil
 }
+
 func (p *Policy) WaitWrites(ctx context.Context) error {
 	p.mu.RLock()
 	fence := p.writeSequence
@@ -545,12 +630,8 @@ func (p *Policy) SetIncident(i Incident) error {
 	return fmt.Errorf("incident not found")
 }
 
-var tags = regexp.MustCompile(`<[^>]*>`)
-
 func normalizedText(s string) string {
-	if strings.IndexByte(s, '<') >= 0 {
-		s = tags.ReplaceAllString(s, " ")
-	}
+	s = stripTagText(s)
 	s = html.UnescapeString(s)
 	s = strings.ToLower(norm.NFKC.String(s))
 	return normalizedWhitespace(s)

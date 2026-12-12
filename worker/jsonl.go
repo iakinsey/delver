@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/iakinsey/delver/content"
+	"github.com/iakinsey/delver/flow"
 	"github.com/iakinsey/delver/history"
 	"github.com/iakinsey/delver/protection"
 	"github.com/iakinsey/delver/repetition"
 	"github.com/iakinsey/delver/types"
 	"sync"
+	"time"
 )
 
 type JSONLParams struct {
@@ -18,6 +21,7 @@ type JSONLParams struct {
 	History history.Options `json:"history"`
 }
 type jsonlWorker struct {
+	controller *flow.Controller
 	bodyFields []string
 	retainText bool
 	repeated   *repetition.Settings
@@ -26,6 +30,8 @@ type jsonlWorker struct {
 	writer     *history.Writer
 	options    history.Options
 }
+
+func (s *jsonlWorker) SetFlow(c *flow.Controller, _ flow.Policy) { s.controller = c }
 
 func NewJSONLWorker(params JSONLParams) (Worker, error) {
 	w, e := history.NewWriter(params.Path, params.History)
@@ -37,6 +43,7 @@ func NewJSONLWorker(params JSONLParams) (Worker, error) {
 func (s *jsonlWorker) OnMessage(msg types.Message) (interface{}, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	started := time.Now()
 	settings := repetition.Default()
 	if s.repeated != nil {
 		settings = *s.repeated
@@ -49,7 +56,15 @@ func (s *jsonlWorker) OnMessage(msg types.Message) (interface{}, error) {
 	if e != nil {
 		return nil, e
 	}
-	return nil, s.writer.Append(append(raw, '\n'))
+	if s.controller != nil {
+		s.controller.Measure("sink_prepare", time.Since(started))
+	}
+	started = time.Now()
+	e = s.writer.Append(append(raw, '\n'))
+	if s.controller != nil {
+		s.controller.Measure("sink_append", time.Since(started))
+	}
+	return nil, e
 }
 func (s *jsonlWorker) OnComplete() {
 	s.mu.Lock()
@@ -77,7 +92,7 @@ func (s *jsonlWorker) PurgeMatching(ctx context.Context, match func(string) bool
 	err := history.RewriteLive(ctx, path, func(line []byte) ([]byte, bool, error) {
 		clean, changed, e := protection.SanitizeJSON(line, match)
 		if e != nil {
-			return nil, false, e
+			return nil, false, fmt.Errorf("purge results: %w", e)
 		}
 		if clean == nil {
 			return nil, changed, nil
@@ -90,6 +105,13 @@ func (s *jsonlWorker) PurgeMatching(ctx context.Context, match func(string) bool
 		err = errors.Join(err, s.writer.Refresh())
 	}
 	return err
+}
+
+func (s *jsonlWorker) VerifyNoMatches(ctx context.Context, match func(string) bool) error {
+	s.mu.Lock()
+	path := s.writer.Path()
+	s.mu.Unlock()
+	return protection.VerifyJSONL(ctx, path, match)
 }
 
 func (s *jsonlWorker) ConvertHistory(ctx context.Context, options history.Options, progress func(int64)) error {

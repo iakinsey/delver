@@ -2,7 +2,25 @@
 
 The guided workspace configures frontier workers without a scenario file. Synthetic pipeline examples are in `application/testdata/examples`. Run `go run ./examples/site`, start `go run .`, and create a crawl using `http://localhost:8088/`. Scope and hostname rules apply to seeds, discoveries, feeds, and redirects.
 
-## Pipeline
+## Resident pipeline
+
+New guided runs use the resident origin-first backend. `origin_frontier` implements
+the existing request-queue contracts with Pebble persistence, 4,096 virtual buckets
+and four physical shards by default. Seed admission, fetching, extraction, discovery
+routing and report projection remain ordinary workers or jobs. SQLite stores report
+metadata; temporary response objects retain their processing/retry lifecycle.
+
+Selection reads bounded active origin heads. Discovery routing, report projection,
+retirement, retention and revisits use durable continuations. Existing saved runs
+keep their backend until explicitly migrated. Custom pipelines keep their declared
+resources and worker interfaces.
+
+See [Resident origin frontier](../originfrontier/README.md) for ownership, migration,
+protection, recovery and validation details. The following resource and publisher
+configuration describes the retained legacy pipeline used by existing custom
+pipelines, migration and comparison tests.
+
+## Legacy pipeline
 
 Existing seed publisher → crawl queue → HTTP fetcher → composite extractor → frontier accumulator → shared frontier store. A frontier publisher job replenishes the crawl queue from the store; a cleanup job expires history. Workers use the normal worker/job managers and inherit pause, resume, cancellation, and shutdown. They do not run a separate runtime. The accumulator must consume every analysis outcome for frontier requests.
 

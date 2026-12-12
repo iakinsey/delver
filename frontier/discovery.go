@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/dgraph-io/badger/v3"
+	"github.com/iakinsey/delver/frontiermodel"
 	"github.com/iakinsey/delver/protection"
 	"github.com/iakinsey/delver/types/message"
 	"github.com/iakinsey/delver/util"
@@ -48,66 +49,124 @@ func (s *Store) StageDiscovery(ctx context.Context, id string, requests []messag
 				}
 			}
 		}
-		err := s.policy.GuardMany(uris, func() error {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			if err := s.checkDisk(); err != nil {
-				return err
-			}
-			return s.update(func(tx *badger.Txn) error {
-				marker := fmt.Sprintf("discovery/%s/%08d", digest, start)
-				if _, err := tx.Get([]byte(marker)); err == nil {
-					return nil
-				} else if err != badger.ErrKeyNotFound {
+		coalesced := int64(0)
+		commit := func(coalesce bool) error {
+			coalesced = 0
+			return s.policy.GuardMany(uris, func() error {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				if err := ctx.Err(); err != nil {
 					return err
 				}
-				remaining, skipped := 0, 0
-				for i := start; i < end; i++ {
-					if s.trapBlocked(tx, requests[i].URI) || blocked[i] || len(s.params.ExcludedExtensions) > 0 && util.URLFileExcluded(requests[i].URI, s.params.ExcludedExtensions) {
-						// Preserve admission validation before accepting an excluded input.
-						if requests[i].Depth < 0 || requests[i].Hops < 0 {
-							return fmt.Errorf("negative traversal depth")
-						}
-						if _, err := Normalize(requests[i].URI, ""); err != nil {
+				if err := s.checkDisk(); err != nil {
+					return err
+				}
+				return s.update(func(tx *badger.Txn) error {
+					marker := fmt.Sprintf("discovery/%s/%08d", digest, start)
+					if _, err := tx.Get([]byte(marker)); err == nil {
+						return nil
+					} else if err != badger.ErrKeyNotFound {
+						return err
+					}
+					remaining, skipped := 0, 0
+					var classification *repeatedClassifier
+					if coalesce {
+						classification = newRepeatedClassifier(s, tx)
+					}
+					for i := start; i < end; i++ {
+						if err := ctx.Err(); err != nil {
 							return err
 						}
-						skipped++
-						continue
+						if s.trapBlocked(tx, requests[i].URI) || blocked[i] || len(s.params.ExcludedExtensions) > 0 && util.URLFileExcluded(requests[i].URI, s.params.ExcludedExtensions) {
+							// Preserve admission validation before accepting an excluded input.
+							if requests[i].Depth < 0 || requests[i].Hops < 0 {
+								return fmt.Errorf("negative traversal depth")
+							}
+							if _, err := Normalize(requests[i].URI, ""); err != nil {
+								return err
+							}
+							skipped++
+							continue
+						}
+						if coalesce {
+							consumed, err := s.coalesceKnownDiscovery(tx, requests[i], classification)
+							if err != nil {
+								return err
+							}
+							if consumed {
+								coalesced++
+								continue
+							}
+						}
+						key := fmt.Sprintf("staged/%s/%08d", digest, i)
+						if err := write(tx, key, requests[i]); err != nil {
+							return err
+						}
+						remaining++
 					}
-					key := fmt.Sprintf("staged/%s/%08d", digest, i)
-					if err := write(tx, key, requests[i]); err != nil {
+					if skipped > 0 {
+						if err := increment(tx, "meta/policy_skips", int64(skipped)); err != nil {
+							return err
+						}
+					}
+					if remaining == 0 {
+						return writeTTL(tx, marker, 0, time.Duration(s.params.Retention.DedupFor))
+					}
+					if err := increment(tx, "meta/staged", int64(remaining)); err != nil {
 						return err
 					}
-					remaining++
-				}
-				if skipped > 0 {
-					if err := increment(tx, "meta/policy_skips", int64(skipped)); err != nil {
+					if err := write(tx, marker, remaining); err != nil {
 						return err
 					}
-				}
-				if remaining == 0 {
-					return writeTTL(tx, marker, 0, time.Duration(s.params.Retention.DedupFor))
-				}
-				if err := increment(tx, "meta/staged", int64(remaining)); err != nil {
-					return err
-				}
-				if err := write(tx, marker, remaining); err != nil {
-					return err
-				}
-				if s.hasRepeated.Load() {
-					return s.routeRepeatedChunk(tx, marker)
-				}
-				return nil
+					if s.hasRepeated.Load() {
+						return s.routeRepeatedChunk(tx, marker)
+					}
+					return nil
+				})
 			})
-		})
+		}
+		native := s.originCatalogSelected.Load()
+		err := commit(native)
+		if native && errors.Is(err, badger.ErrTxnTooBig) {
+			// A retained canonical payload can be much larger than this incoming
+			// discovery. Roll back all merges and keep the original small staged
+			// transfer; its existing admission path splits oversized mutations.
+			err = commit(false)
+		}
 		if errors.Is(err, protection.ErrBlocked) {
 			return protection.ErrChanged
 		}
 		if err != nil {
 			return s.storageError(err)
 		}
+		if coalesced > 0 {
+			s.publicationMetric("discovery_coalesced", coalesced)
+		}
 	}
 	return nil
+}
+
+// The canonical catalog already provides exact URL identity. A discovery that
+// cannot change traversal state needs only its provenance merged and the chunk
+// receipt committed; writing another staged payload would defer the same no-op
+// until a later admission pass. Better paths and changed exclusion policies
+// retain ordinary staging, including its capacity and recovery behavior.
+func (s *Store) coalesceKnownDiscovery(tx *badger.Txn, request message.FetcherRequest, cache *repeatedClassifier) (bool, error) {
+	uri, err := Normalize(request.URI, "")
+	if err != nil {
+		return false, err
+	}
+	request.URI = uri
+	var current Candidate
+	if err := s.readCandidate(tx, uri, &current); err == badger.ErrKeyNotFound {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	if !frontiermodel.CoalescibleDiscovery(current, request, s.exclusionPolicy) {
+		return false, nil
+	}
+	return true, s.updateRepeatedCandidate(tx, &current, request.Origin, cache)
 }
 
 // DrainDiscovery uses a bounded rotating window. Capacity hints are local to
@@ -123,9 +182,10 @@ func (s *Store) DrainDiscovery(ctx context.Context, limit int) (int, error) {
 	hosts := map[string]int{}
 	known := map[string]bool{}
 	available := 0
+	var staged int64
 	cursor := ""
-	err := s.view(func(tx *badger.Txn) error {
-		var staged int64
+	readStarted := time.Now()
+	err := s.boundedReadView(func(tx *badger.Txn) error {
 		if err := repeatedRead(tx, "meta/staged", &staged); err != nil {
 			return err
 		}
@@ -137,9 +197,6 @@ func (s *Store) DrainDiscovery(ctx context.Context, limit int) (int, error) {
 			return err
 		}
 		available = s.params.MaxPending - pending
-		if available <= 0 {
-			return nil
-		}
 		if s.hasRepeated.Load() {
 			routed, ready, err := s.repeatedDiscoveryWindow(tx, limit)
 			if err != nil {
@@ -165,11 +222,10 @@ func (s *Store) DrainDiscovery(ctx context.Context, limit int) (int, error) {
 						}
 						hosts[e.host] = s.params.MaxPendingPerOrigin - n
 					}
-					if _, err := tx.Get([]byte("u/" + uri)); err == nil {
-						known[uri] = true
-					} else if err != badger.ErrKeyNotFound {
+					if err := s.classifyAdmissionCapacity(tx, &e, known); err != nil {
 						return err
 					}
+					e.parked = s.trapBlocked(tx, e.request.URI)
 					entries = append(entries, e)
 				}
 				return nil
@@ -209,12 +265,11 @@ func (s *Store) DrainDiscovery(ctx context.Context, limit int) (int, error) {
 					}
 					hosts[host] = s.params.MaxPendingPerOrigin - n
 				}
-				if _, err := tx.Get([]byte("u/" + uri)); err == nil {
-					known[uri] = true
-				} else if err != badger.ErrKeyNotFound {
+				entry := discoveryEntry{key: key, request: request, host: host, parked: s.trapBlocked(tx, uri)}
+				if err := s.classifyAdmissionCapacity(tx, &entry, known); err != nil {
 					return err
 				}
-				entries = append(entries, discoveryEntry{key: key, request: request, host: host})
+				entries = append(entries, entry)
 			}
 			return nil
 		}
@@ -232,11 +287,52 @@ func (s *Store) DrainDiscovery(ctx context.Context, limit int) (int, error) {
 		}
 		return nil
 	})
+	s.publisherDuration("publisher_discovery_read", time.Since(readStarted))
 	if err != nil {
 		return 0, err
 	}
-	if available <= 0 || len(entries) == 0 {
+	if len(entries) == 0 {
 		return 0, nil
+	}
+	admissionStarted := time.Now()
+	admissionMeasured := false
+	defer func() {
+		if !admissionMeasured {
+			s.publisherDuration("publisher_discovery_admit", time.Since(admissionStarted))
+		}
+	}()
+	// Known exclusions must not make unrelated records lose their batch. The
+	// ordinary path and final write fences still recheck the current policy.
+	for i := range entries {
+		if entries[i].stale {
+			continue
+		}
+		err := s.policy.Check(entries[i].request.URI)
+		if err != nil && !errors.Is(err, protection.ErrBlocked) {
+			return 0, err
+		}
+		entries[i].excluded = errors.Is(err, protection.ErrBlocked) || util.URLFileExcluded(entries[i].request.URI, s.params.ExcludedExtensions)
+	}
+	if available <= 0 && staged <= int64(len(entries)) {
+		// A complete, capacity-dependent window needs no cursor write while
+		// full. Larger windows still rotate to reach neutral work behind it.
+		neutral := false
+		for _, entry := range entries {
+			neutral = neutral || entry.stale || entry.routeOnly || entry.excluded || entry.parked || !admissionEntryNeedsSlot(entry, known)
+		}
+		if !neutral {
+			return 0, nil
+		}
+	}
+	// Commit one bounded window together, including retained capacity deferrals.
+	// Authoritative rejections still roll back into the existing fallback.
+	if len(entries) <= 128 {
+		count, handled, err := s.commitDiscoveryWindow(ctx, entries, cursor)
+		if handled {
+			s.publisherDuration("publisher_discovery_admit", time.Since(admissionStarted))
+			admissionMeasured = true
+			return count, err
+		}
 	}
 	completed := []discoveryEntry{}
 	consumed, deferrals := 0, 0
@@ -247,30 +343,15 @@ func (s *Store) DrainDiscovery(ctx context.Context, limit int) (int, error) {
 	for at, e := range entries {
 		if at >= batchEnd {
 			end := min(len(entries), at+128)
-			// Known-path updates consume no slot. Fit only new URLs to the
-			// available headroom so partial windows keep their batch fast path.
-			slots := available
-			for i := at; i < end; i++ {
-				if known[entries[i].request.URI] {
-					continue
-				}
-				if slots <= 0 {
-					end = i
-					break
-				}
-				slots--
-			}
-			batchEnd = end
-			batched, err = s.batchAdmissions(ctx, entries[at:end], hosts, available, known)
+			rows, n := capacityAdmissionWindow(entries[at:end], hosts, available, known)
+			batchEnd = at + n
+			batched, err = s.batchAdmissions(ctx, rows)
 			if err != nil {
 				return consumed, err
 			}
 		}
 		if err := ctx.Err(); err != nil {
 			return consumed, err
-		}
-		if available <= 0 {
-			break
 		}
 		last = e.key
 		if e.route != "" {
@@ -286,28 +367,34 @@ func (s *Store) DrainDiscovery(ctx context.Context, limit int) (int, error) {
 		if policyError != nil && !errors.Is(policyError, protection.ErrBlocked) {
 			return consumed, policyError
 		}
-		if errors.Is(policyError, protection.ErrBlocked) || len(s.params.ExcludedExtensions) > 0 && util.URLFileExcluded(e.request.URI, s.params.ExcludedExtensions) {
+		if e.excluded || errors.Is(policyError, protection.ErrBlocked) || len(s.params.ExcludedExtensions) > 0 && util.URLFileExcluded(e.request.URI, s.params.ExcludedExtensions) {
 			if e.request.Depth < 0 || e.request.Hops < 0 {
 				return consumed, fmt.Errorf("negative traversal depth")
 			}
 			e.excluded = true
+			e.parked = false
 			consumed++
 			completed = append(completed, e)
 			continue
 		}
+		if e.parked {
+			completed = append(completed, e)
+			consumed++
+			continue
+		}
 		// Existing records may be duplicates or better paths needing no new slot.
-		if hosts[e.host] <= 0 && !known[e.request.URI] {
+		if (available <= 0 || hosts[e.host] <= 0) && admissionEntryNeedsSlot(e, known) {
 			deferrals++
 			continue
 		}
-		used := batched[e.key]
+		used, committed := batched[e.key]
 		var result error
-		if batched == nil {
+		if !committed {
 			used, result = s.admit(ctx, e.request)
 		}
 		if result == nil {
-			known[e.request.URI] = true
 			if used {
+				known[e.request.URI] = true
 				available--
 				hosts[e.host]--
 			}
@@ -342,65 +429,80 @@ func (s *Store) DrainDiscovery(ctx context.Context, limit int) (int, error) {
 			return consumed, result
 		}
 	}
-	if err := s.checkpointDiscovery(ctx, completed, cursor, last, deferrals, attempted[:]...); err != nil {
+	s.publisherDuration("publisher_discovery_admit", time.Since(admissionStarted))
+	admissionMeasured = true
+	ackStarted := time.Now()
+	err = s.checkpointDiscovery(ctx, completed, cursor, last, deferrals, attempted[:]...)
+	s.publisherDuration("publisher_discovery_ack", time.Since(ackStarted))
+	if err != nil {
 		return consumed, err
 	}
 	return consumed, nil
 }
 
 type discoveryEntry struct {
-	noSlot       bool
-	stale        bool
-	route        string
-	routeClass   int
-	repeated     bool
-	key          string
-	request      message.FetcherRequest
-	host         string
-	rejected     bool
-	excluded     bool
-	parked       bool
-	purgeReceipt bool
+	capacityKnown bool
+	needsSlot     bool
+	routeOnly     bool
+	noSlot        bool
+	stale         bool
+	route         string
+	routeClass    int
+	repeated      bool
+	key           string
+	request       message.FetcherRequest
+	host          string
+	rejected      bool
+	excluded      bool
+	parked        bool
+	purgeReceipt  bool
 }
 
 // Admission and staging cleanup deliberately remain separate transactions.
 // Interrupted cleanup replays through idempotent admission. Each cleanup chunk
 // is atomic, including its marker counts; a deleted cursor remains seekable.
 func (s *Store) checkpointDiscovery(ctx context.Context, entries []discoveryEntry, previous, last string, deferrals int, attempted ...discoveryEntry) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rotation := int64(deferrals)
-	for _, entry := range entries {
-		if entry.stale || entry.excluded || entry.rejected || entry.parked || entry.noSlot {
-			rotation++
+	uris := []string{}
+	for n := range entries {
+		e := &entries[n]
+		if !e.parked {
+			continue
+		}
+		for _, ref := range []*string{&e.request.Origin, &e.request.ScopeRoot} {
+			if *ref == "" {
+				continue
+			}
+			err := s.policy.Check(*ref)
+			if errors.Is(err, protection.ErrBlocked) {
+				*ref = ""
+			} else if err != nil {
+				return err
+			}
+		}
+		uris = append(uris, e.request.URI)
+		if e.request.Origin != "" {
+			uris = append(uris, e.request.Origin)
+		}
+		if e.request.ScopeRoot != "" {
+			uris = append(uris, e.request.ScopeRoot)
 		}
 	}
+	if len(uris) == 0 {
+		return s.checkpointDiscoveryGuarded(ctx, entries, previous, last, deferrals, attempted...)
+	}
+	err := s.policy.GuardMany(uris, func() error {
+		return s.checkpointDiscoveryGuarded(ctx, entries, previous, last, deferrals, attempted...)
+	})
+	if errors.Is(err, protection.ErrBlocked) {
+		return protection.ErrChanged
+	}
+	return err
+}
+func (s *Store) checkpointDiscoveryGuarded(ctx context.Context, entries []discoveryEntry, previous, last string, deferrals int, attempted ...discoveryEntry) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	checkpoint := func(tx *badger.Txn) error {
-		for _, e := range attempted {
-			if err := s.checkpointRepeatedRoute(tx, e); err != nil {
-				return err
-			}
-		}
-		var current string
-		if err := read(tx, "meta/staged_cursor", &current); err != nil && err != badger.ErrKeyNotFound {
-			return err
-		}
-		// An overlapping pass must not rewind another caller's cursor.
-		// Equality also permits normal wrap-around.
-		if current == previous && last != "" {
-			if err := write(tx, "meta/staged_cursor", last); err != nil {
-				return err
-			}
-		}
-		if s.hasRepeated.Load() && rotation > 0 {
-			if err := increment(tx, "repeated/stage_deferral_step", rotation); err != nil {
-				return err
-			}
-		}
-		if deferrals > 0 {
-			return increment(tx, "meta/capacity_deferrals", int64(deferrals))
-		}
-		return nil
+		return s.checkpointDiscoveryProgress(tx, entries, previous, last, deferrals, attempted...)
 	}
 	size := 128
 	for at := 0; at < len(entries); {
@@ -455,6 +557,9 @@ func (s *Store) checkpointDiscovery(ctx context.Context, entries []discoveryEntr
 }
 
 func (s *Store) ackDiscovery(tx *badger.Txn, e discoveryEntry, caches ...*repeatedAcks) (bool, error) {
+	if e.routeOnly {
+		return false, nil
+	}
 	if _, err := tx.Get([]byte(e.key)); err == badger.ErrKeyNotFound {
 		return false, s.ackRepeatedChunk(tx, e.key, caches...)
 	} else if err != nil {

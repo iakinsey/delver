@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/iakinsey/delver/frontier"
+	"github.com/iakinsey/delver/report"
 )
 
 func (w *Workspace) handleTraps(ctx context.Context, r *CrawlRecord, slot *crawlSlot, action string, raw json.RawMessage) (interface{}, error) {
@@ -33,6 +34,47 @@ func (w *Workspace) handleTraps(ctx context.Context, r *CrawlRecord, slot *crawl
 	}
 	if selected == nil {
 		return nil, fmt.Errorf("run required")
+	}
+	if selected.FrontierBackend == OriginFrontierBackend {
+		if action == "trap_restore" {
+			if req.Site == "" {
+				return nil, fmt.Errorf("site required")
+			}
+			_, err := w.withOriginFrontier(ctx, r, slot, selected.ID, func(resource interface{}, _ CrawlRun) error {
+				owner, ok := resource.(interface {
+					SetTrapAllowed(context.Context, string) error
+					ProjectReports(context.Context) (uint64, error)
+				})
+				if !ok {
+					return fmt.Errorf("native frontier does not declare trap restoration support")
+				}
+				if err := owner.SetTrapAllowed(ctx, req.Site); err != nil {
+					return err
+				}
+				for {
+					debt, err := owner.ProjectReports(ctx)
+					if err != nil || debt == 0 {
+						return err
+					}
+				}
+			})
+			if err != nil {
+				return nil, err
+			}
+			_, err = w.withOriginResource(ctx, r, slot, selected.ID, "origin_backlog", "legacy_frontier", func(resource interface{}, _ CrawlRun) error {
+				owner, ok := resource.(interface {
+					RestoreTrap(context.Context, string) error
+				})
+				if !ok {
+					return fmt.Errorf("retired frontier does not declare trap restoration support")
+				}
+				return owner.RestoreTrap(ctx, req.Site)
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+		return w.nativeReportTrapDecisions(ctx, r.ID, *selected)
 	}
 	var store *frontier.Store
 	if slot.supervisor != nil && slot.supervisor.runID == selected.ID && slot.supervisor.control != nil {
@@ -86,6 +128,30 @@ func (w *Workspace) handleTraps(ctx context.Context, r *CrawlRecord, slot *crawl
 		}
 	}
 	return store.TrapDecisions(ctx)
+}
+
+// Native owners project decisions in the same durable stream as report rows.
+// Reading Network filters never opens a frontier or waits on its storage owner.
+func (w *Workspace) nativeReportTrapDecisions(ctx context.Context, crawlID string, run CrawlRun) ([]frontier.TrapDecision, error) {
+	store, err := report.Open(savedRunReportPath(w.runRoot(crawlID, run.ID), run), false)
+	if err != nil {
+		return nil, err
+	}
+	defer store.Close()
+	store.SetProtection(w.protection)
+	decisions := []frontier.TrapDecision{}
+	cursor := ""
+	for {
+		rows, next, err := store.ReadTrapDecisions(ctx, cursor, 128)
+		if err != nil {
+			return nil, err
+		}
+		decisions = append(decisions, rows...)
+		if next == cursor {
+			return decisions, nil
+		}
+		cursor = next
+	}
 }
 
 // reportTrapSites loads active exclusions for exactly the selected run.

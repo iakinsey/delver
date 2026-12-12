@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/iakinsey/delver/application"
+	"github.com/iakinsey/delver/originfrontier/crawler"
 	"os"
 	"os/signal"
 	"syscall"
@@ -12,6 +13,7 @@ import (
 )
 
 func main() {
+	crawler.RegisterNative()
 	options := application.Options{}
 	flag.StringVar(&options.Address, "listen", "", "Workspace listen address (default 127.0.0.1:8080)")
 	flag.DurationVar(&options.StartupTimeout, "startup-timeout", 5*time.Minute, "Crawl runtime startup timeout")

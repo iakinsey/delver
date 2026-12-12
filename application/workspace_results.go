@@ -35,14 +35,16 @@ func (w *Workspace) recentResults(r *CrawlRecord, runID string) (interface{}, er
 		return nil, err
 	}
 	path := ""
-	for _, worker := range a.Workers {
-		if worker.Type == "jsonl_sink" {
+	for _, worker := range historyOutputWorkers(a) {
+		if path == "" || worker.Type == "frontier_next_processor" {
 			var p struct {
 				Path string `json:"path"`
 			}
 			if json.Unmarshal(worker.Parameters, &p) == nil {
 				path = p.Path
-				break
+				if worker.Type == "frontier_next_processor" {
+					break
+				}
 			}
 		}
 	}

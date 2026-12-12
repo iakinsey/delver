@@ -645,14 +645,24 @@ export default function Workspace({ defaults }) {
                 ["Fetch queue", frame?.queues?.requests],
                 ["Frontier backlog", stats.pending_and_active],
                 ["Processed", stats.terminal_outcomes],
-                ["Unique HTML", stats.unique_html],
-                ["Failed fetches", stats.failed_fetches],
-              ].map(([label, value]) => (
-                <div key={label}>
-                  <strong>{value || 0}</strong>
-                  <span>{label}</span>
-                </div>
-              ))}
+                [
+                  stats.unique_html_estimated
+                    ? "Unique HTML (est.)"
+                    : "Unique HTML",
+                  stats.unique_html,
+                ],
+                [
+                  "Failed fetches",
+                  frame.fetch?.totals?.failures ?? stats.failed_fetches,
+                ],
+              ]
+                .filter(([, value]) => value !== undefined && value !== null)
+                .map(([label, value]) => (
+                  <div key={label}>
+                    <strong>{value || 0}</strong>
+                    <span>{label}</span>
+                  </div>
+                ))}
             </div>
             {pipelineFailures > 0 && (
               <p role="alert" className="crawl-error">

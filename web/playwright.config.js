@@ -9,7 +9,10 @@ export default defineConfig({
   testDir: "./e2e",
   outputDir: artifacts,
   globalSetup: "./e2e/globalSetup.mjs",
-  workers: Math.min(4, os.availableParallelism()),
+  // The inventory mutates workspace-wide protection and execution limits.
+  // Run those scenarios sequentially; multi-crawl concurrency is exercised
+  // inside its dedicated cases against the real shared broker.
+  workers: 1,
   retries: 0,
   globalTimeout: 25 * 60 * 1000,
   timeout: 60000,

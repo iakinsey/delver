@@ -68,28 +68,42 @@ func NormalizeURL(raw string) (string, error) { return normalizeURL(raw, false) 
 // cover authenticated requests without storing credentials in an incident.
 func NormalizeDestination(raw string) (string, error) { return normalizeURL(raw, true) }
 func normalizeURL(raw string, credentials bool) (string, error) {
+	u, err := normalizedLocation(raw, credentials)
+	if err != nil {
+		return "", err
+	}
+	return u.String(), nil
+}
+
+// Keep the normalized parsed location available to matchers so a domain-only
+// lookup need not serialize and reparse the same URL.
+func normalizedLocation(raw string, credentials bool) (*url.URL, error) {
 	raw = strings.TrimSpace(raw)
 	u, e := url.Parse(raw)
 	if e != nil || u.Hostname() == "" || u.User != nil && !credentials || u.Scheme != "http" && u.Scheme != "https" {
-		return "", fmt.Errorf("HTTP(S) URL without credentials required")
+		return nil, fmt.Errorf("HTTP(S) URL without credentials required")
 	}
 	u.User = nil
 	port := u.Port()
 	if port != "" {
 		n, e := strconv.Atoi(port)
 		if e != nil || n < 1 || n > 65535 {
-			return "", fmt.Errorf("invalid URL port")
+			return nil, fmt.Errorf("invalid URL port")
 		}
 	}
 	rawHost := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	h := rawHost
 	if ip := net.ParseIP(rawHost); ip != nil {
 		h = ip.String()
+	} else if plainASCIIHostname(rawHost) {
+		// Conservative LDH labels are already in Lookup's ASCII form. Keep
+		// every uncertain label on the original IDNA validation path.
+		h = rawHost
 	} else {
 		h, e = idna.Lookup.ToASCII(rawHost)
 	}
 	if e != nil {
-		return "", e
+		return nil, e
 	}
 	u.Host = h
 	if strings.Contains(h, ":") {
@@ -102,7 +116,38 @@ func normalizeURL(raw string, credentials bool) (string, error) {
 	if u.Path == "" {
 		u.Path = "/"
 	}
-	return u.String(), nil
+	return u, nil
+}
+
+func plainASCIIHostname(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	for len(host) > 0 {
+		label, rest, more := strings.Cut(host, ".")
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		// IDNA reserves the third/fourth-position hyphen pair, including
+		// A-labels whose punycode must still be decoded and validated.
+		if len(label) >= 4 && label[2] == '-' && label[3] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+		if !more {
+			return true
+		}
+		if rest == "" {
+			return false
+		}
+		host = rest
+	}
+	return false
 }
 func ParseList(text string) ([]Entry, error) {
 	if len(text) > 64<<20 {

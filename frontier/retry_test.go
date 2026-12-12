@@ -98,6 +98,24 @@ func TestHostCooldownAdmitsSingleRecoveryProbe(t *testing.T) {
 	_, err = s.Reserve(context.Background(), rows[1])
 	require.NoError(t, err)
 }
+
+func TestLocalStorageFailureRetriesWithoutPenalizingHost(t *testing.T) {
+	p := retryParams(t.TempDir())
+	p.Retry.FailureThreshold = 1
+	s, err := OpenStore(p)
+	require.NoError(t, err)
+	defer s.Close()
+	c := reserveURL(t, s, "http://healthy.example/first")
+	r := message.FetcherResponse{FetcherRequest: c.Request, FailureClass: "storage", Retryable: true}
+	require.NoError(t, s.Outcome(r))
+	require.NoError(t, s.Outcome(r))
+	counts, err := s.Counts()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, counts["retries_scheduled"])
+	require.Zero(t, counts["host_cooldowns"])
+	// The sibling remains admissible while the failed request retains its retry.
+	reserveURL(t, s, "http://healthy.example/second")
+}
 func TestPolicyFailuresDoNotRetryAndRetryAfterIsRespected(t *testing.T) {
 	s, err := OpenStore(retryParams(t.TempDir()))
 	require.NoError(t, err)

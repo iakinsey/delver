@@ -48,7 +48,7 @@ func (s *Store) ensureFreshIndexes() error {
 					return err
 				}
 				var c Candidate
-				if err := read(tx, "u/"+uri, &c); err != nil {
+				if err := s.readCandidate(tx, uri, &c); err != nil {
 					return err
 				}
 				if c.State != "pending" || c.Request.Attempt != 0 {

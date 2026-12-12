@@ -42,6 +42,11 @@ func (s *crawlQueue) Counts() (map[string]int64, error) {
 		}
 		return nil
 	})
+	if err == nil && s.residentDelivery && s.origins != nil {
+		owned := min(counts["pending"], s.origins.Metrics()["origin_executing"])
+		counts["pending"] -= owned
+		counts["leased"] += owned
+	}
 	return counts, err
 }
 func (s *fileQueue) Counts() (map[string]int64, error) {

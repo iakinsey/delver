@@ -24,9 +24,6 @@ import (
 // Report requests use their own compact endpoints, never the full status/source
 // response. Existing run ownership and storage paths remain authoritative.
 func (w *Workspace) handleReport(ctx context.Context, r *CrawlRecord, slot *crawlSlot, action string, raw json.RawMessage) (interface{}, error) {
-	if (action == "records_page" || action == "host_report" || action == "hosts" || action == "host_graph") && w.protection.HasUnfinished() {
-		return nil, fmt.Errorf("protection cleanup pending")
-	}
 	var req struct {
 		RunID     string `json:"run_id"`
 		HideTraps bool   `json:"hide_traps"`
@@ -348,10 +345,7 @@ func (w *Workspace) backfillReport(crawlID, runID, path, statePath string, slot 
 			cursor = next
 		}
 	}
-	for _, worker := range a.Workers {
-		if worker.Type != "jsonl_sink" {
-			continue
-		}
+	for _, worker := range historyOutputWorkers(a) {
 		var params struct {
 			Path string `json:"path"`
 		}
@@ -541,7 +535,7 @@ func savedRunReportPath(root string, run CrawlRun) string {
 // accepted conversion prevents another importer from starting in the gap.
 func historyConversionActive(r *CrawlRecord) bool {
 	for _, op := range r.Operations {
-		if (op.Action == "text_remove" || op.Action == "history_convert") && (op.State == "accepted" || op.State == "running") {
+		if (op.Action == "text_remove" || op.Action == "history_convert" || op.Action == "frontier_migrate") && (op.State == "accepted" || op.State == "running") {
 			return true
 		}
 	}

@@ -34,7 +34,7 @@ func patchQueueCache(raw json.RawMessage) (interface{}, error) {
 	found := map[string]bool{}
 	for _, entry := range resources {
 		resource, ok := entry.(map[string]interface{})
-		if !ok || resource["type"] != "crawl_queue" {
+		if !ok || resource["type"] != "crawl_queue" && resource["type"] != "origin_frontier" {
 			continue
 		}
 		name, _ := resource["name"].(string)

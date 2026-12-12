@@ -280,6 +280,31 @@ func TestSharedCleanupFailureAndSingleRetryCoverAllMembers(t *testing.T) {
 	}
 }
 
+func TestChangedProtectionRevisionRequeuesCapturedCleanup(t *testing.T) {
+	w, cid, rid := maintenanceFixture(t)
+	release, err := w.holdProtectionCleanup(context.Background())
+	require.NoError(t, err)
+	defer release()
+	incident, err := w.protection.Trigger("http://captured.test/", "synthetic", cid, rid, 0)
+	require.ErrorIs(t, err, protection.ErrBlocked)
+	incident.Progress["targets"] = "captured"
+	incident.Progress["destination"] = "purging"
+	require.NoError(t, w.protection.SetIncident(incident))
+	w.recordProtectionCleanupError([]protection.Incident{incident}, fmt.Errorf("rewrite fence: %w", protection.ErrChanged))
+	queued, err := w.protection.PrivateIncident(incident.ID)
+	require.NoError(t, err)
+	require.Equal(t, "pending", queued.State)
+	require.Empty(t, queued.Error)
+	require.Equal(t, incident.Targets, queued.Targets)
+	require.Equal(t, "captured", queued.Progress["targets"])
+	require.Equal(t, "purging", queued.Progress["destination"])
+	w.recordProtectionCleanupError([]protection.Incident{queued}, fmt.Errorf("synthetic storage failure"))
+	failed, err := w.protection.PrivateIncident(incident.ID)
+	require.NoError(t, err)
+	require.Equal(t, "failed", failed.State)
+	require.Contains(t, failed.Error, "synthetic storage failure")
+}
+
 func TestReassessmentChecksFailedRecordURLAndTitleWithoutInventingBodyCoverage(t *testing.T) {
 	w, cid, rid := maintenanceFixture(t)
 	run := w.records[cid].Runs[0]

@@ -7,12 +7,19 @@ import (
 	"time"
 
 	"github.com/dgraph-io/badger/v3"
+	"github.com/iakinsey/delver/types/message"
 	"github.com/iakinsey/delver/util"
 )
 
 // ScanCursor is a transient position in the existing reserved, retry and fresh
 // indexes. Keys remain valid seek positions after deletion. Nothing is persisted.
 type ScanCursor struct {
+	OriginFormat  int
+	OriginMerged  bool
+	OriginAfter   [4]string
+	OriginDone    [4]bool
+	OriginStart   string
+	OriginWrapped [4]bool
 	After         [3]string
 	Done          [3]bool
 	RepeatedAfter string
@@ -24,18 +31,30 @@ type CandidatePage struct {
 	Candidates         []Candidate
 	Cursor             ScanCursor
 	Inspected, Cooling int
+	HostDeferred       int
+	PolicyDeferred     int
 	Complete           bool
 }
 
 // ScanCandidates bounds inspected records, not just returned candidates. A caller
 // continues a refill across passes and resets the cursor when the refill or sweep
 // completes. Cooling entries cannot pin every pass to the same index prefix.
-func (s *Store) scanLegacyCandidates(ctx context.Context, strategy string, cursor ScanCursor, limit int) (CandidatePage, error) {
+func (s *Store) scanLegacyCandidates(ctx context.Context, strategy string, cursor ScanCursor, limit int, admission ...func(message.FetcherRequest) (bool, error)) (CandidatePage, error) {
 	page := CandidatePage{Cursor: cursor}
+	var firstReady time.Time
+	defer func() {
+		if !firstReady.IsZero() {
+			s.publisherDuration("publisher_scan_after_ready", time.Since(firstReady))
+		}
+	}()
 	if limit < 1 {
 		return page, fmt.Errorf("candidate scan limit must be positive")
 	}
-	err := s.view(func(tx *badger.Txn) error {
+	view := s.view
+	if s.originCatalogSelected.Load() {
+		view = s.selectionView
+	}
+	err := view(func(tx *badger.Txn) error {
 		prefix := "b/"
 		diverse := strategy == "host_diverse" || strategy == "adaptive"
 		if strategy == "depth_first" {
@@ -49,51 +68,112 @@ func (s *Store) scanLegacyCandidates(ctx context.Context, strategy string, curso
 			page.Cursor.Done[1] = true
 		}
 		prefixes := [3]string{"reserved/", "retry_ready/", prefix}
+
+		for stream, key := range []string{"meta/reserved"} {
+			empty, err := emptySchedulingCounter(tx, key)
+			if err != nil {
+				return err
+			}
+			if empty {
+				page.Cursor.Done[stream] = true
+			}
+		}
 		cooling := map[string]bool{}
+		emptySites := map[string]bool{}
+		skippedSites, tombstones := int64(0), int64(0)
+		defer func() {
+			s.publicationMetric("empty_sites_skipped", skippedSites)
+			s.publicationMetric("candidate_tombstones", tombstones)
+		}()
 		seen := map[string]bool{}
-		now := time.Now().UnixNano()
+		now := s.clockNow().UnixNano()
 		scan := func(stream, budget int) error {
 			if page.Cursor.Done[stream] || budget <= 0 {
 				return nil
 			}
+			span, bounded := schedulingSpan{}, false
+			if len(admission) > 0 && admission[0] != nil {
+				span, bounded = s.schedulingSpan(tx, prefixes[stream])
+			}
+			if bounded && (span.first == "" || page.Cursor.After[stream] != "" && page.Cursor.After[stream]+"\x00" > span.last) {
+				page.Cursor.Done[stream] = true
+				return nil
+			}
 			opts := badger.DefaultIteratorOptions
 			opts.PrefetchValues = false
+			opts.AllVersions = true
+			opts.Prefix = []byte(prefixes[stream])
 			it := tx.NewIterator(opts)
 			defer it.Close()
 			start := prefixes[stream]
 			if page.Cursor.After[stream] != "" {
 				start = page.Cursor.After[stream]
 			}
+			if bounded && start < span.first {
+				start = span.first
+			}
 			it.Seek([]byte(start))
 			if it.Valid() && string(it.Item().Key()) == page.Cursor.After[stream] {
-				it.Next()
+				nextPhysicalKey(it, page.Cursor.After[stream])
 			}
-			for n := 0; it.ValidForPrefix([]byte(prefixes[stream])) && n < budget; n++ {
+			for n := 0; it.ValidForPrefix([]byte(prefixes[stream])) && (!bounded || string(it.Item().Key()) <= span.last) && n < budget; n++ {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
 				key := string(it.Item().Key())
 				page.Cursor.After[stream] = key
 				page.Inspected++
+				if diverse && stream == 2 {
+					end, empty, err := emptySchedulingSite(tx, key, prefixes[stream], emptySites)
+					if err != nil {
+						return err
+					}
+					if empty {
+						skippedSites++
+						page.Cursor.After[stream] = end
+						it.Seek([]byte(end))
+						continue
+					}
+				}
+				if it.Item().IsDeletedOrExpired() {
+					tombstones++
+					nextPhysicalKey(it, key)
+					continue
+				}
 				var uri string
-				if err := read(tx, key, &uri); err != nil {
+				if stream == 2 {
+					var err error
+					uri, err = schedulingURI(key, prefixes[stream], diverse)
+					if err != nil {
+						return err
+					}
+					blocked, err := coolingURI(tx, uri, now, cooling)
+					if err != nil {
+						return err
+					}
+					if blocked {
+						page.Cooling++
+						nextPhysicalKey(it, key)
+						continue
+					}
+				} else if err := read(tx, key, &uri); err != nil {
 					return err
 				}
 				var c Candidate
-				if err := read(tx, "u/"+uri, &c); err != nil {
+				if err := s.readCandidate(tx, uri, &c); err != nil {
 					return err
 				}
 				if !seen[uri] && (stream == 0 && c.State == "reserved" || stream != 0 && c.State == "pending") {
 					if s.trapBlocked(tx, c.Request.URI) {
 						page.Trapped = append(page.Trapped, c)
 						seen[uri] = true
-						it.Next()
+						nextPhysicalKey(it, key)
 						continue
 					}
 					if util.URLFileExcluded(c.Request.URI, s.params.ExcludedExtensions) {
 						page.Excluded = append(page.Excluded, c)
 						seen[uri] = true
-						it.Next()
+						nextPhysicalKey(it, key)
 						continue
 					}
 					blocked := false
@@ -112,6 +192,20 @@ func (s *Store) scanLegacyCandidates(ctx context.Context, strategy string, curso
 					if blocked {
 						page.Cooling++
 					} else {
+						ready, deferred, err := s.publicationCandidateReady(c.Request, admission)
+						if err != nil {
+							return err
+						}
+						if !ready {
+							if deferred {
+								page.HostDeferred++
+							}
+							nextPhysicalKey(it, key)
+							continue
+						}
+						if firstReady.IsZero() {
+							firstReady = time.Now()
+						}
 						page.Candidates = append(page.Candidates, c)
 						seen[uri] = true
 						if diverse && stream == 2 {
@@ -122,9 +216,9 @@ func (s *Store) scanLegacyCandidates(ctx context.Context, strategy string, curso
 						}
 					}
 				}
-				it.Next()
+				nextPhysicalKey(it, key)
 			}
-			page.Cursor.Done[stream] = !it.ValidForPrefix([]byte(prefixes[stream]))
+			page.Cursor.Done[stream] = !it.ValidForPrefix([]byte(prefixes[stream])) || bounded && string(it.Item().Key()) > span.last
 			return nil
 		}
 		// Recovery and retry work each receive a bounded share; unused capacity is

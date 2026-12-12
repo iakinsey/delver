@@ -20,6 +20,11 @@ const run=(cmd,args,output=report)=>{
 };
 run("npm",["--prefix","web","run","build"]);
 run("node",["scripts/package-ui.mjs"]);
+// Share one freshly built fixture across every browser phase. Each backend
+// still owns a separate workspace and dynamically assigned network listeners.
+const fixture=path.resolve(root,"workspace-fixture");
+run("go",["build","-o",fixture,"./examples/workspace-fixture"]);
+process.env.DELVER_E2E_FIXTURE_BINARY=fixture;
 // Each invocation owns a fresh backend. Scale-fixture seeding and graph
 // generation must not compete with ordinary workspace mutations.
 const phases=[{name:"ordinary",args:isolated.length?["--grep-invert",`(${isolated.map(c=>escape(c.title)).join("|")})$`]:[]},...isolated.map((c,i)=>({name:`isolated-${i+1}`,args:[c.file,"--grep",`${escape(c.title)}$`]}))];

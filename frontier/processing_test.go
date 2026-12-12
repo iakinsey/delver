@@ -72,7 +72,15 @@ func TestProcessingSelectionMatchesLegacyWindows(t *testing.T) {
 				got, actualReady, err := s.repeatedDiscoveryWindow(tx, limit)
 				require.NoError(t, err)
 				require.Equal(t, ready, actualReady)
-				require.Equal(t, want, got, "trial=%d limit=%d", trial, limit)
+				if trial < 9 {
+					require.Equal(t, want, got, "trial=%d limit=%d", trial, limit)
+				} else {
+					// Physical tombstones now consume the bounded window. Keep the
+					// legacy oracle for per-class live ordering and complete row values.
+					full, _, err := legacyRepeatedDiscoveryWindow(s, tx, 4096)
+					require.NoError(t, err)
+					requirePhysicalWindowPrefix(t, full, got)
+				}
 				return nil
 			}))
 		}
@@ -197,11 +205,38 @@ func TestProcessingSelectionBorrowingMatchesLegacy(t *testing.T) {
 				require.NoError(t, err)
 				got, _, err := s.repeatedDiscoveryWindow(tx, 256)
 				require.NoError(t, err)
-				require.Equal(t, want, got)
+				requirePhysicalWindowPrefix(t, want, got)
 				return nil
 			}))
 			_, err := s.DrainDiscovery(context.Background(), 128)
 			require.NoError(t, err)
 		}
+	}
+}
+
+// Deleted routing keys may occupy bounded work slots, but must never reorder
+// or fabricate live entries in either priority class.
+func requirePhysicalWindowPrefix(t *testing.T, want, got []discoveryEntry) {
+	t.Helper()
+	for class := 0; class < 2; class++ {
+		expected := []discoveryEntry{}
+		actual := []discoveryEntry{}
+		for _, e := range want {
+			if e.routeClass == class {
+				expected = append(expected, e)
+			}
+		}
+		for _, e := range got {
+			if e.routeOnly {
+				require.True(t, e.stale)
+				require.Empty(t, e.key)
+				continue
+			}
+			if e.routeClass == class {
+				actual = append(actual, e)
+			}
+		}
+		require.LessOrEqual(t, len(actual), len(expected))
+		require.Equal(t, expected[:len(actual)], actual)
 	}
 }

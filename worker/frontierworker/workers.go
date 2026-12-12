@@ -47,17 +47,20 @@ type Worker struct {
 	Reporter report.Writer
 	metrics  metrics.MetricSink
 	Params
-	Kind               string
-	lastHost           string
-	step               uint64
-	repeatedStep       uint64
-	Selector           frontier.Selector
-	allow, deny        *regexp.Regexp
-	scanCursor         frontier.ScanCursor
-	nextCleanup        time.Time
-	Filters            []frontier.Filter
-	publisherAdmission bool
-	refillWasEmpty     bool
+	Kind                    string
+	lastHost                string
+	step                    uint64
+	repeatedStep            uint64
+	Selector                frontier.Selector
+	allow, deny             *regexp.Regexp
+	scanCursor              frontier.ScanCursor
+	nextCleanup             time.Time
+	Filters                 []frontier.Filter
+	publisherAdmission      bool
+	refillWasEmpty          bool
+	maintenanceCursor       int
+	maintenanceCycleStarted time.Time
+	maintenanceCycleWork    time.Duration
 }
 
 func (w *Worker) SetProtection(p *protection.Policy) { w.policy = p }
@@ -77,8 +80,8 @@ func (w *Worker) Wakeup() <-chan struct{} {
 	return nil
 }
 
-// Connected publishers drain durable staging. Standalone accumulators retain
-// immediate admission unless application preparation explicitly connects one.
+// Connected publishers own durable staging admission and repeated projection.
+// Standalone accumulators retain immediate admission and projection.
 func (w *Worker) SetPublisherAdmission(enabled bool) { w.publisherAdmission = enabled }
 
 func New(p Params, kind string) (*Worker, error) {
@@ -168,6 +171,8 @@ func (w *Worker) OnMessageContext(ctx context.Context, m types.Message) (interfa
 	if w.Kind == "publisher" {
 		return nil, w.publish(ctx)
 	}
+	started := time.Now()
+	defer w.publicationTiming("frontier_accumulate", started)
 	var c message.CompositeAnalysis
 	if err := json.Unmarshal(m.Message, &c); err != nil {
 		return nil, err
@@ -190,46 +195,12 @@ func (w *Worker) OnMessageContext(ctx context.Context, m types.Message) (interfa
 	if err != nil {
 		return nil, err
 	}
-	if target, ok := w.Store.(interface {
-		OutcomeAnalysis(context.Context, string, message.CompositeAnalysis, []string) error
-	}); ok {
-		if err := target.OutcomeAnalysis(ctx, m.ID, c, links); err != nil {
-			return nil, err
-		}
-	} else if err := w.Store.Outcome(c.FetcherResponse); err != nil {
+	gatewayBlocked, err := w.recordAnalysis(ctx, m.ID, c, links)
+	if err != nil {
 		return nil, err
 	}
-	if target, ok := w.Store.(interface {
-		FlushRepeated(context.Context, repetition.Writer) error
-	}); ok {
-		if reporter, ok := w.Reporter.(repetition.Writer); ok {
-			if err := target.FlushRepeated(ctx, reporter); err != nil {
-				return nil, err
-			}
-		}
-	}
-	gatewayBlocked := false
-	if target, ok := w.Store.(interface {
-		ObserveGateway(context.Context, message.CompositeAnalysis, features.URIs) (bool, error)
-	}); ok {
-		gatewayBlocked, err = target.ObserveGateway(ctx, c, links)
-		if err != nil {
-			return nil, err
-		}
-	}
-	var adversarial features.Adversarial
-	if c.LoadPermissive(features.AdversarialField, &adversarial) && adversarial.Structure != nil {
-		if target, ok := w.Store.(interface {
-			ObserveTrap(context.Context, trap.Observation) (bool, error)
-		}); ok {
-			_, e := target.ObserveTrap(ctx, *adversarial.Structure)
-			if e != nil {
-				return nil, e
-			}
-			// The persisted site exclusions filter staging. Independent outward
-			// destinations remain eligible after this page supplies decisive evidence.
-		}
-	}
+	// Persisted site exclusions filter staging; independent outward destinations
+	// remain eligible after this page supplies decisive evidence.
 	var discoveries []message.FetcherRequest
 	for _, link := range links {
 		if e := w.policy.Check(link); e != nil {
@@ -283,6 +254,7 @@ func (w *Worker) OnMessageContext(ctx context.Context, m types.Message) (interfa
 		discoveries = append(discoveries, message.FetcherRequest{URI: uri, Origin: c.URI, Depth: depth, Hops: hops, ScopeRoot: c.ScopeRoot})
 	}
 	if w.Reporter != nil {
+		reportStarted := time.Now()
 		records := []report.URL{}
 		for _, r := range discoveries {
 			if !util.URLFileExcluded(r.URI, admissionExtensions(w.Store)) {
@@ -297,6 +269,7 @@ func (w *Worker) OnMessageContext(ctx context.Context, m types.Message) (interfa
 		} else {
 			reportErr = w.Reporter.Discover(ctx, records)
 		}
+		w.publicationTiming("frontier_report", reportStarted)
 		if reportErr != nil {
 			return nil, reportErr
 		}
@@ -305,7 +278,7 @@ func (w *Worker) OnMessageContext(ctx context.Context, m types.Message) (interfa
 		discoveries = nil
 	}
 	id := fmt.Sprintf("%s:%s:%d:%d:%s", c.RequestID, c.URI, c.Depth, c.Hops, m.ID)
-	if err := w.Store.StageDiscovery(ctx, id, discoveries); err != nil {
+	if err := w.accumulationPhase("frontier_stage", func() error { return w.Store.StageDiscovery(ctx, id, discoveries) }); err != nil {
 		return nil, err
 	}
 	if w.publisherAdmission {
@@ -314,8 +287,102 @@ func (w *Worker) OnMessageContext(ctx context.Context, m types.Message) (interfa
 	_, err = w.Store.DrainDiscovery(ctx, w.BatchSize)
 	return nil, err
 }
+
+// Native resources may commit their related analysis updates together. Custom
+// resources retain their existing outcome/gateway/trap methods.
+func (w *Worker) recordAnalysis(ctx context.Context, id string, c message.CompositeAnalysis, links features.URIs) (bool, error) {
+	var err error
+	if target, ok := w.Store.(interface {
+		AccumulateAnalysis(context.Context, string, message.CompositeAnalysis, features.URIs) (bool, error)
+	}); ok {
+		var blocked bool
+		err = w.accumulationPhase("frontier_analysis", func() error { var e error; blocked, e = target.AccumulateAnalysis(ctx, id, c, links); return e })
+		if err != nil {
+			return false, err
+		}
+		return blocked, w.flushAccumulation(ctx)
+	}
+	if err := w.accumulationPhase("frontier_outcome", func() error {
+		if target, ok := w.Store.(interface {
+			OutcomeAnalysis(context.Context, string, message.CompositeAnalysis, []string) error
+		}); ok {
+			return target.OutcomeAnalysis(ctx, id, c, links)
+		}
+		return w.Store.Outcome(c.FetcherResponse)
+	}); err != nil {
+		return false, err
+	}
+	if err := w.flushAccumulation(ctx); err != nil {
+		return false, err
+	}
+	gatewayBlocked := false
+	if target, ok := w.Store.(interface {
+		ObserveGateway(context.Context, message.CompositeAnalysis, features.URIs) (bool, error)
+	}); ok {
+		err = w.accumulationPhase("frontier_gateway", func() error {
+			var e error
+			gatewayBlocked, e = target.ObserveGateway(ctx, c, links)
+			return e
+		})
+		if err != nil {
+			return false, err
+		}
+	}
+	if err := w.accumulationPhase("frontier_trap", func() error {
+		var adversarial features.Adversarial
+		if c.LoadPermissive(features.AdversarialField, &adversarial) && adversarial.Structure != nil {
+			if target, ok := w.Store.(interface {
+				ObserveTrap(context.Context, trap.Observation) (bool, error)
+			}); ok {
+				_, e := target.ObserveTrap(ctx, *adversarial.Structure)
+				return e
+			}
+		}
+		return nil
+	}); err != nil {
+		return false, err
+	}
+	return gatewayBlocked, nil
+}
+
+func (w *Worker) flushAccumulation(ctx context.Context) error {
+	if !w.publisherAdmission {
+		if target, ok := w.Store.(interface {
+			FlushRepeated(context.Context, repetition.Writer) error
+		}); ok {
+			if reporter, ok := w.Reporter.(repetition.Writer); ok {
+				if err := target.FlushRepeated(ctx, reporter); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (w *Worker) accumulationPhase(name string, run func() error) error {
+	started := time.Now()
+	defer w.publicationTiming(name, started)
+	return run()
+}
+
 func domain(h string) string { return util.SiteKey(h) }
 func (w *Worker) publishReady(ctx context.Context) error {
+	selectionStarted := time.Now()
+	selectionMeasured, selectionEnabled := false, true
+	var selectionElapsed time.Duration
+	var policyStarted time.Time
+	defer func() {
+		if !selectionMeasured {
+			selectionElapsed += time.Since(selectionStarted)
+		}
+		if !policyStarted.IsZero() {
+			selectionElapsed += time.Since(policyStarted)
+		}
+		if selectionEnabled && w.Flow != nil {
+			w.Flow.Measure("publisher_selection", selectionElapsed)
+		}
+	}()
 	w.refillWasEmpty = false
 	if source, ok := w.Store.(interface{ RepeatedDispatchStep() (uint64, error) }); ok {
 		step, err := source.RepeatedDispatchStep()
@@ -346,7 +413,9 @@ func (w *Worker) publishReady(ctx context.Context) error {
 		remaining, _, window, dispatchReason = w.Flow.DispatchQueueBounds(int(n), int(raw))
 		w.Window = window
 	}
+	w.publicationTiming("publisher_capacity", selectionStarted)
 	if remaining <= 0 {
+		selectionMeasured, selectionEnabled = true, false
 		if w.Flow != nil {
 			w.Flow.ReportDispatch(0, 0, 0, 0, false, dispatchReason)
 		}
@@ -355,18 +424,57 @@ func (w *Worker) publishReady(ctx context.Context) error {
 	if w.Flow == nil && remaining > w.BatchSize {
 		remaining = w.BatchSize
 	}
-	selectionStarted := time.Now()
 	var candidates []frontier.Candidate
 	var err error
 	inspected, cooling := 0, 0
+	hostDeferred := 0
+	policyDeferred := 0
 	complete := true
 	if scanner, ok := w.Store.(interface {
 		ScanCandidates(context.Context, string, frontier.ScanCursor, int) (frontier.CandidatePage, error)
 	}); ok {
-		page, e := scanner.ScanCandidates(ctx, w.Strategy, w.scanCursor, w.Window)
+		var page frontier.CandidatePage
+		var e error
+		handled := false
+		if w.publisherAdmission {
+			if native, ok := w.Store.(interface {
+				ScanOriginPublicationCandidates(context.Context, string, string, frontier.ScanCursor, int, int, func(message.FetcherRequest) (bool, error), func(string) (int, error)) (frontier.CandidatePage, error)
+			}); ok && w.Selector == nil {
+				if output, ok := w.Output.(interface {
+					PublicationReady(message.FetcherRequest) (bool, error)
+					PublicationOriginCapacity(string) (int, error)
+				}); ok {
+					wanted := min(128, remaining)
+					if w.Strategy == "adaptive" {
+						wanted = w.Window
+					}
+					page, e = native.ScanOriginPublicationCandidates(ctx, w.Strategy, w.lastHost, w.scanCursor, w.Window, wanted, output.PublicationReady, output.PublicationOriginCapacity)
+					handled = true
+				}
+			}
+			if native, ok := w.Store.(interface {
+				ScanPublicationCandidates(context.Context, string, frontier.ScanCursor, int, func(message.FetcherRequest) (bool, error)) (frontier.CandidatePage, error)
+			}); ok && !handled {
+				if output, ok := w.Output.(publicationAdmission); ok {
+					page, e = native.ScanPublicationCandidates(ctx, w.Strategy, w.scanCursor, w.Window, output.PublicationReady)
+					handled = true
+				}
+			}
+		}
+		if !handled {
+			page, e = scanner.ScanCandidates(ctx, w.Strategy, w.scanCursor, w.Window)
+		}
+		hostDeferred = page.HostDeferred
+		policyDeferred = page.PolicyDeferred
 		err = e
 		if err == nil {
 			if target, ok := w.Store.(interface {
+				ParkOriginTraps(context.Context, []frontier.Candidate) error
+			}); ok {
+				if e := target.ParkOriginTraps(ctx, page.Trapped); e != nil {
+					return e
+				}
+			} else if target, ok := w.Store.(interface {
 				ParkTraps(context.Context, []frontier.Candidate) error
 			}); ok {
 				if e := target.ParkTraps(ctx, page.Trapped); e != nil {
@@ -394,12 +502,12 @@ func (w *Worker) publishReady(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	hostDeferred := 0
 	w.refillWasEmpty = len(candidates) == 0 && complete
 	filtered := candidates[:0]
 	for _, c := range candidates {
 		if e := w.policy.Check(c.Request.URI); e != nil {
 			if errors.Is(e, protection.ErrBlocked) {
+				policyDeferred++
 				continue
 			}
 			return e
@@ -417,9 +525,20 @@ func (w *Worker) publishReady(ctx context.Context) error {
 		filtered = append(filtered, c)
 	}
 	candidates = filtered
-	w.publicationTiming("publisher_selection", selectionStarted)
+	var scores map[string]float64
+	if w.Strategy == "adaptive" {
+		scores, err = w.Store.Scores(candidates)
+		if err != nil {
+			return err
+		}
+	}
+	selectionElapsed = time.Since(selectionStarted)
+	selectionMeasured = true
 	eligible, published := len(candidates), 0
 	reason := "no pending work"
+	if policyDeferred > 0 {
+		reason = "protection policy"
+	}
 	if hostDeferred > 0 {
 		reason = "host admission capacity"
 	}
@@ -437,16 +556,9 @@ func (w *Worker) publishReady(ctx context.Context) error {
 	} else if cooling > 0 {
 		reason = "host cooldown"
 	}
-	var scores map[string]float64
-	if w.Strategy == "adaptive" {
-		scores, err = w.Store.Scores(candidates)
-		if err != nil {
-			return err
-		}
-	}
 	if storage, ok := w.Store.(reservationBatcher); ok && w.Selector == nil {
 		if output, ok := w.Output.(publicationBatchQueue); ok {
-			result, e := w.publishBatches(ctx, storage, output, candidates, remaining, scores)
+			result, e := w.publishBatches(ctx, storage, output, candidates, remaining, scores, &selectionElapsed)
 			remaining = result.remaining
 			published += result.published
 			eligible -= result.rejected
@@ -462,6 +574,7 @@ func (w *Worker) publishReady(ctx context.Context) error {
 		}
 	}
 	step, repeatedStep, lastHost := w.step, w.repeatedStep, w.lastHost
+	policyStarted = time.Now()
 	for len(candidates) > 0 && remaining > 0 {
 		at, selectErr := w.selectCandidate(candidates, lastHost, step, repeatedStep, scores)
 		if selectErr != nil {
@@ -470,7 +583,10 @@ func (w *Worker) publishReady(ctx context.Context) error {
 
 		c := candidates[at]
 		candidates = append(candidates[:at], candidates[at+1:]...)
+		selectionElapsed += time.Since(policyStarted)
+		policyStarted = time.Time{}
 		c, err = w.publishCandidate(ctx, c)
+		policyStarted = time.Now()
 		if errors.Is(err, errOriginCapacity) {
 			hostDeferred++
 			eligible--
@@ -504,6 +620,14 @@ func (w *Worker) publishReady(ctx context.Context) error {
 			reason = "request budget reached"
 			eligible = 0
 			break
+		}
+		if errors.Is(err, frontier.ErrStaleCandidate) {
+			eligible--
+			reason = "candidate changed"
+			if w.Flow != nil {
+				w.Flow.Counter("selection_stale", 1)
+			}
+			continue
 		}
 		if errors.Is(err, frontier.ErrCooling) {
 			cooling++
@@ -605,47 +729,103 @@ func (w *Worker) publish(ctx context.Context) error {
 	}
 	return nil
 }
+func (w *Worker) maintenancePhase(name string, run func() error) error {
+	start := time.Now()
+	err := run()
+	w.publicationTiming("publisher_maintenance_"+name, start)
+	return err
+}
+
+// Native recurring publishers yield to refills between existing bounded phases.
+// The quantum is checked between transactions; it never interrupts a commit.
 func (w *Worker) maintainPublication(ctx context.Context) error {
-	if target, ok := w.Store.(interface {
-		MaintainRepeatedRouting(context.Context, int) error
-	}); ok {
-		if err := target.MaintainRepeatedRouting(ctx, 128); err != nil {
-			return err
-		}
-	}
-	if target, ok := w.Store.(interface {
-		FlushRepeated(context.Context, repetition.Writer) error
-	}); ok {
-		if reporter, ok := w.Reporter.(repetition.Writer); ok {
-			if err := target.FlushRepeated(ctx, reporter); err != nil {
+	if !w.publisherAdmission || w.Kind != "publisher" {
+		for phase := 0; phase < 6; phase++ {
+			if err := w.runPublicationMaintenancePhase(ctx, phase); err != nil {
 				return err
 			}
 		}
+		return nil
 	}
+	pass := time.Now()
+	for n := 0; n < 6; n++ {
+		if w.maintenanceCycleStarted.IsZero() {
+			w.maintenanceCycleStarted = time.Now()
+		}
+		// Discovery first also preserves prompt initial admission on an empty frontier.
+		phase := (w.maintenanceCursor + 5) % 6
+		started := time.Now()
+		err := w.runPublicationMaintenancePhase(ctx, phase)
+		w.maintenanceCycleWork += time.Since(started)
+		if err != nil {
+			return err
+		}
+		w.maintenanceCursor = (w.maintenanceCursor + 1) % 6
+		if w.maintenanceCursor == 0 {
+			if w.Flow != nil {
+				w.Flow.Measure("publisher_maintenance_cycle", time.Since(w.maintenanceCycleStarted))
+				w.Flow.Measure("publisher_maintenance_cycle_work", w.maintenanceCycleWork)
+			}
+			w.maintenanceCycleStarted = time.Time{}
+			w.maintenanceCycleWork = 0
+		}
+		if time.Since(pass) >= 10*time.Millisecond {
+			break
+		}
+	}
+	return nil
+}
 
-	if target, ok := w.Store.(interface {
-		DrainParked(context.Context, int) error
-	}); ok {
-		if e := target.DrainParked(ctx, w.BatchSize); e != nil {
-			return e
-		}
+func (w *Worker) runPublicationMaintenancePhase(ctx context.Context, phase int) error {
+	batchSize := w.BatchSize
+	if w.publisherAdmission {
+		batchSize = min(128, batchSize)
 	}
-	if target, ok := w.Store.(interface {
-		DrainRetries(context.Context, int) error
-	}); ok {
-		if err := target.DrainRetries(ctx, w.Window); err != nil {
+	switch phase {
+	case 0:
+		if target, ok := w.Store.(interface {
+			MaintainRepeatedRouting(context.Context, int) error
+		}); ok {
+			return w.maintenancePhase("routing", func() error { return target.MaintainRepeatedRouting(ctx, 128) })
+		}
+	case 1:
+		if target, ok := w.Store.(interface {
+			FlushRepeated(context.Context, repetition.Writer) error
+		}); ok {
+			if reporter, ok := w.Reporter.(repetition.Writer); ok {
+				return w.maintenancePhase("projection", func() error {
+					if measured, ok := w.Store.(interface {
+						FlushRepeatedMeasured(context.Context, repetition.Writer, func(string, time.Duration)) error
+					}); ok && w.Flow != nil {
+						return measured.FlushRepeatedMeasured(ctx, reporter, w.Flow.Measure)
+					}
+					return target.FlushRepeated(ctx, reporter)
+				})
+			}
+		}
+	case 2:
+		if target, ok := w.Store.(interface {
+			DrainParked(context.Context, int) error
+		}); ok {
+			return w.maintenancePhase("parked", func() error { return target.DrainParked(ctx, batchSize) })
+		}
+	case 3:
+		if target, ok := w.Store.(interface {
+			DrainRetries(context.Context, int) error
+		}); ok {
+			return w.maintenancePhase("retries", func() error { return target.DrainRetries(ctx, min(128, w.Window)) })
+		}
+	case 4:
+		if target, ok := w.Store.(interface {
+			DrainRecrawls(context.Context, int) error
+		}); ok {
+			return w.maintenancePhase("recrawls", func() error { return target.DrainRecrawls(ctx, min(128, w.Window)) })
+		}
+	case 5:
+		return w.maintenancePhase("discovery", func() error {
+			_, err := w.Store.DrainDiscovery(ctx, batchSize)
 			return err
-		}
-	}
-	if target, ok := w.Store.(interface {
-		DrainRecrawls(context.Context, int) error
-	}); ok {
-		if err := target.DrainRecrawls(ctx, w.Window); err != nil {
-			return err
-		}
-	}
-	if _, err := w.Store.DrainDiscovery(ctx, w.BatchSize); err != nil {
-		return err
+		})
 	}
 	return nil
 }

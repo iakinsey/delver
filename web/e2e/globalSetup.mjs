@@ -8,17 +8,26 @@ import { promisify } from "node:util";
 export async function startFixture({ legacy = false } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "delver-browser-"));
   const stateFile = path.join(root, "fixture.json"),
-    binary = path.join(root, "fixture");
+    sharedBinary = process.env.DELVER_E2E_FIXTURE_BINARY,
+    binary = sharedBinary || path.join(root, "fixture");
   const log = await open(path.join(root, "fixture.log"), "a");
   const repository = path.resolve(
     path.dirname(fileURLToPath(import.meta.url)),
     "../..",
   );
-  await promisify(execFile)(
-    "go",
-    ["build", "-o", binary, "./examples/workspace-fixture"],
-    { cwd: repository },
-  );
+  if (!sharedBinary) {
+    try {
+      await promisify(execFile)(
+        "go",
+        ["build", "-o", binary, "./examples/workspace-fixture"],
+        { cwd: repository },
+      );
+    } catch (error) {
+      await log.close();
+      await rm(root, { recursive: true, force: true });
+      throw error;
+    }
+  }
   let child, url, info;
   const stopChild = async () => {
     if (!child || child.exitCode !== null || child.signalCode !== null) return;
@@ -88,6 +97,7 @@ export async function startFixture({ legacy = false } = {}) {
     throw error;
   }
   return {
+    binary,
     storage: path.join(root, "storage"),
     get url() {
       return url;
@@ -106,7 +116,10 @@ export async function startFixture({ legacy = false } = {}) {
   };
 }
 export default async function setup() {
+  // The inventory runner builds a fresh fixture for all phases. Individual
+  // Playwright invocations build it here when no shared binary is supplied.
   const fixture = await startFixture();
+  process.env.DELVER_E2E_FIXTURE_BINARY = fixture.binary;
   process.env.DELVER_E2E_BASE_URL = fixture.url;
   return fixture.stop;
 }

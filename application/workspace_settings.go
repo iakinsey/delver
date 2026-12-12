@@ -28,7 +28,7 @@ func (w *Workspace) loadRegistry(data []byte) error {
 		return err
 	}
 	if envelope.Version != 0 {
-		if envelope.Version != 2 && envelope.Version != 3 {
+		if envelope.Version != 2 && envelope.Version != 3 && envelope.Version != 4 && envelope.Version != 5 && envelope.Version != 6 && envelope.Version != 7 {
 			return fmt.Errorf("unsupported workspace schema %d", envelope.Version)
 		}
 		if envelope.Version == 2 {
@@ -42,6 +42,16 @@ func (w *Workspace) loadRegistry(data []byte) error {
 		if err := json.Unmarshal(data, &registry); err != nil {
 			return err
 		}
+		version, err := originRegistryVersion(envelope.Version, registry.Crawls)
+		if err != nil {
+			return err
+		}
+		if version != envelope.Version {
+			if version == 7 {
+				return fmt.Errorf("retired frontier ownership requires workspace schema 7")
+			}
+			return fmt.Errorf("origin frontier requires workspace schema 6")
+		}
 		if registry.Settings.Revision == 0 {
 			return fmt.Errorf("invalid workspace settings revision")
 		}
@@ -50,6 +60,7 @@ func (w *Workspace) loadRegistry(data []byte) error {
 		}
 		w.settings = registry.Settings
 		w.records = registry.Crawls
+		w.registryVersion = max(3, envelope.Version)
 		return nil
 	}
 	// Retain an exact private copy before converting old registry/state formats.
@@ -206,11 +217,17 @@ func (w *Workspace) HandleWorkspace(ctx context.Context, action string, raw json
 
 // An incomplete backup is never accepted as a successful migration checkpoint.
 func (w *Workspace) backupRetentionRegistry(data []byte) error {
+	return w.backupWorkspaceRegistry(data, "crawls-v2.json")
+}
+func (w *Workspace) backupWorkspaceRegistry(data []byte, name string) error {
+	if filepath.Base(name) != name {
+		return fmt.Errorf("invalid registry backup name")
+	}
 	dir := filepath.Join(w.root, "migration-backups")
 	if e := os.MkdirAll(dir, 0700); e != nil {
 		return e
 	}
-	path := filepath.Join(dir, "crawls-v2.json")
+	path := filepath.Join(dir, name)
 	if previous, e := os.ReadFile(path); e == nil {
 		if !bytes.Equal(previous, data) {
 			return fmt.Errorf("workspace migration backup differs from source registry")
@@ -219,7 +236,7 @@ func (w *Workspace) backupRetentionRegistry(data []byte) error {
 	} else if !os.IsNotExist(e) {
 		return e
 	}
-	f, e := os.CreateTemp(dir, ".crawls-v2-*")
+	f, e := os.CreateTemp(dir, ".registry-backup-*")
 	if e != nil {
 		return e
 	}

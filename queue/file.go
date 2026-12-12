@@ -34,6 +34,7 @@ const identifierRegex = `^\d+-\d+-\d+-` + nameRegex + "$"
 var errQueueEmpty = errors.New("queue is empty")
 
 type fileQueue struct {
+	preparation     sync.RWMutex // private writes may overlap; cleanup joins them before reading private files
 	content         *ContentPolicy
 	candidates      []fileCandidate
 	candidatesReady bool
@@ -184,6 +185,8 @@ func (s *fileQueue) Put(message types.Message, priority int) error {
 	return s.policy.GuardPayload(message.Message, func() error { return s.putProtected(message, priority) })
 }
 func (s *fileQueue) putProtected(message types.Message, priority int) error {
+	s.preparation.RLock()
+	defer s.preparation.RUnlock()
 	clean, e := s.policy.SanitizePayload(message.Message)
 	if e != nil {
 		return e
@@ -193,15 +196,12 @@ func (s *fileQueue) putProtected(message types.Message, priority int) error {
 	}
 	message.Message = clean
 
-	s.putLock.Lock()
-	defer s.putLock.Unlock()
+	// Prepare and synchronously persist the private file without monopolizing
+	// dispatch or acknowledgments. Only publication changes queue ownership.
 	select {
 	case <-s.terminate:
 		return errors.New("queue stopped")
 	default:
-	}
-	if s.maxSize > 0 && s.Len() >= int64(s.maxSize) {
-		return errors.New("queue capacity exceeded")
 	}
 	sequence := atomic.AddUint64(&s.messageCounter, 1)
 
@@ -237,6 +237,27 @@ func (s *fileQueue) putProtected(message types.Message, priority int) error {
 		return errors.Wrap(err, "failed to close file for queue put")
 	}
 
+	s.putLock.Lock()
+	defer s.putLock.Unlock()
+	select {
+	case <-s.terminate:
+		return errors.New("queue stopped")
+	default:
+	}
+	if s.maxSize > 0 {
+		count := s.Len()
+		if count < 0 {
+			return errors.New("failed to count queue records")
+		}
+		if count >= int64(s.maxSize) {
+			return errors.New("queue capacity exceeded")
+		}
+	}
+	// The guard keeps cleanup behind this write. Recheck the destination at
+	// publication as preparation may have overlapped a new quarantine.
+	if err := s.policy.CheckPayload(message.Message); err != nil {
+		return err
+	}
 	if err := os.Rename(writingPath, finalPath); err != nil {
 		return errors.Wrap(err, "failed to rename file for queue put")
 	}
@@ -246,9 +267,14 @@ func (s *fileQueue) putProtected(message types.Message, priority int) error {
 }
 
 func (s *fileQueue) Prepare() error {
+	s.preparation.Lock()
+	defer s.preparation.Unlock()
 	s.putLock.Lock()
 	defer s.putLock.Unlock()
 	s.invalidateCandidatesLocked()
+	if err := s.removePrivateOrphansLocked(); err != nil {
+		return err
+	}
 	if err := s.restoreReplays(); err != nil {
 		return err
 	}
@@ -574,41 +600,70 @@ func (s *fileQueue) SaveOutputs(msg types.Message, outputs []types.Message) erro
 	return s.policy.GuardPayload(msg.Message, func() error { return s.saveProtectedOutputs(msg, outputs) })
 }
 func (s *fileQueue) saveProtectedOutputs(msg types.Message, outputs []types.Message) error {
-	s.putLock.Lock()
-	defer s.putLock.Unlock()
-	kept := []types.Message{}
-	for _, m := range outputs {
-		clean, e := s.policy.SanitizePayload(m.Message)
-		if e != nil {
-			return e
+	s.preparation.RLock()
+	defer s.preparation.RUnlock()
+	for {
+		kept := make([]types.Message, 0, len(outputs))
+		for _, m := range outputs {
+			clean, err := s.policy.SanitizePayload(m.Message)
+			if err != nil {
+				return err
+			}
+			if clean != nil || len(m.Message) == 0 {
+				m.Message = clean
+				kept = append(kept, m)
+			}
 		}
-		if clean != nil || len(m.Message) == 0 {
-			m.Message = clean
-			kept = append(kept, m)
+		outputs = kept
+		data, err := json.Marshal(outputs)
+		if err != nil {
+			return err
+		}
+		f, err := os.CreateTemp(s.path, ".outputs-*")
+		if err != nil {
+			return err
+		}
+		name := f.Name()
+		publish := func() (retry bool, err error) {
+			defer os.Remove(name)
+			defer f.Close()
+			if _, err = f.Write(data); err != nil {
+				return
+			}
+			if err = f.Sync(); err != nil {
+				return
+			}
+			if err = f.Close(); err != nil {
+				return
+			}
+			s.putLock.Lock()
+			defer s.putLock.Unlock()
+			if err = s.policy.CheckPayload(msg.Message); err != nil {
+				return
+			}
+			// A late child block requires a new durable filtered receipt, preserving
+			// allowed output identities rather than dropping the whole delivery.
+			for _, m := range outputs {
+				if err = s.policy.CheckPayload(m.Message); errors.Is(err, protection.ErrBlocked) {
+					return true, nil
+				} else if err != nil {
+					return
+				}
+			}
+			parent := strings.TrimSuffix(s.outputPath(msg), ".outputs")
+			if _, err = os.Stat(parent); os.IsNotExist(err) {
+				return false, nil
+			} else if err != nil {
+				return
+			}
+			err = os.Rename(name, s.outputPath(msg))
+			return
+		}
+		retry, err := publish()
+		if err != nil || !retry {
+			return err
 		}
 	}
-	outputs = kept
-
-	data, err := json.Marshal(outputs)
-	if err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(s.path, ".outputs-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	defer f.Close()
-	if _, err = f.Write(data); err != nil {
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), s.outputPath(msg))
 }
 
 func (s *fileQueue) ReferencedObjects() ([]types.UUID, error) {
@@ -619,7 +674,7 @@ func (s *fileQueue) ReferencedObjects() ([]types.UUID, error) {
 			return nil, err
 		}
 		for _, entry := range entries {
-			if entry.IsDir() || entry.Name() == ".lock" || strings.HasSuffix(entry.Name(), writingSuffix) {
+			if entry.IsDir() || entry.Name() == ".lock" || privateQueueFile(entry.Name()) {
 				continue
 			}
 			data, err := os.ReadFile(filepath.Join(directory, entry.Name()))

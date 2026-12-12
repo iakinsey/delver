@@ -128,7 +128,9 @@ func (w *Workspace) executeStorageAudit(r *CrawlRecord, slot *crawlSlot, op *Ope
 	defer slot.mu.Unlock()
 	var checkpointErr error
 	last := time.Time{}
-	e = w.withRepeatedStore(ctx, r, slot, req.RunID, func(s *frontier.Store, _ *report.Store, run CrawlRun) error {
+	audit := func(s interface {
+		Audit(context.Context, io.Writer, func(int64)) (frontier.AuditSummary, error)
+	}, run CrawlRun) error {
 		p.RunID = run.ID
 		slot.mu.Unlock()
 		defer slot.mu.Lock()
@@ -154,7 +156,19 @@ func (w *Workspace) executeStorageAudit(r *CrawlRecord, slot *crawlSlot, op *Ope
 		p.Complete = summary.Complete
 		p.Phase = "completed"
 		return nil
+	}
+	handled, e := w.withOriginFrontier(ctx, r, slot, req.RunID, func(owner interface{}, run CrawlRun) error {
+		s, ok := owner.(interface {
+			Audit(context.Context, io.Writer, func(int64)) (frontier.AuditSummary, error)
+		})
+		if !ok {
+			return fmt.Errorf("native frontier does not support storage audit")
+		}
+		return audit(s, run)
 	})
+	if !handled {
+		e = w.withRepeatedStore(ctx, r, slot, req.RunID, func(s *frontier.Store, _ *report.Store, run CrawlRun) error { return audit(s, run) })
+	}
 	if e != nil {
 		return e
 	}

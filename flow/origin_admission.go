@@ -94,6 +94,29 @@ func (a *OriginAccount) PublicationReady(id, origin string) bool {
 	defer a.broker.originMu.Unlock()
 	return a.available(id, origin, n)
 }
+
+// PublicationCapacity is an advisory count for previously unowned work. Exact
+// message replay still uses PublicationReady, which recognizes existing owners.
+// Acquisition and the HTTP gates remain authoritative after this snapshot.
+func (a *OriginAccount) PublicationCapacity(origin string) int {
+	ceiling := a.ceiling()
+	a.broker.originMu.Lock()
+	defer a.broker.originMu.Unlock()
+	if a.closed || a.paused {
+		return 0
+	}
+	capacity := min(a.limit, ceiling)
+	if local := a.local[origin]; local != nil {
+		capacity = min(capacity, a.limit-local.owned)
+	}
+	if shared := a.broker.originCounts[origin]; shared != nil {
+		capacity = min(capacity, ceiling-shared.owned)
+	}
+	if a.hard > 0 {
+		capacity = min(capacity, a.hard-len(a.owners))
+	}
+	return max(0, capacity)
+}
 func (a *OriginAccount) TakePublication(id, origin string) (func(), bool) {
 	n := a.ceiling()
 	a.broker.originMu.Lock()
@@ -231,6 +254,15 @@ func (a *OriginAccount) TryLease(id, origin string) (func(), bool) {
 			}
 		})
 	}, true
+}
+
+// IsLeased reports the ownership already maintained by the native queue's
+// admission account. It does not acquire another lease or change capacity.
+func (a *OriginAccount) IsLeased(id string) bool {
+	a.broker.originMu.Lock()
+	defer a.broker.originMu.Unlock()
+	x := a.owners[id]
+	return x != nil && x.leased
 }
 func (a *OriginAccount) Occupancy() int64 {
 	n := a.ceiling()

@@ -245,11 +245,15 @@ func (s *httpFetcher) doHttpRequest(ctx context.Context, request message.Fetcher
 		// saved copies. Unknown/decompressed lengths retain the streaming path.
 		if !res.Uncompressed && res.ContentLength >= 64<<10 && res.ContentLength <= limit && len(res.TransferEncoding) == 0 && (encoding == "" || strings.EqualFold(encoding, "identity")) {
 			body, readErr := s.readMappedProtected(ctx, request.URI, response.EffectiveURI, source, res.ContentLength, res.Header.Get("Content-Type"))
+			if s.flow != nil {
+				s.flow.Measure("protected_body", time.Since(storageStart))
+			}
 			if readErr == nil {
 				defer body.Close()
 				if s.flow != nil {
 					s.flow.Counter("body_mapped", 1)
 				}
+				commitStart := time.Now()
 				err = s.protection.GuardMany([]string{request.URI, response.EffectiveURI}, func() error {
 					if store, ok := s.ObjectStore.(objectstore.FileObjectStore); ok {
 						var spliced int64
@@ -268,6 +272,9 @@ func (s *httpFetcher) doHttpRequest(ctx context.Context, request message.Fetcher
 					}
 					return err
 				})
+				if s.flow != nil {
+					s.flow.Measure("object_commit", time.Since(commitStart))
+				}
 				return s.finishStorage(response, key, hash, storageStart, err)
 			}
 			if !errorspkg.Is(readErr, errMappedBodyUnavailable) {
@@ -283,15 +290,22 @@ func (s *httpFetcher) doHttpRequest(ctx context.Context, request message.Fetcher
 			s.flow.Counter("body_buffered", 1)
 		}
 		raw, readErr := s.readProtected(ctx, request.URI, response.EffectiveURI, source, res.Header.Get("Content-Type"))
+		if s.flow != nil {
+			s.flow.Measure("protected_body", time.Since(storageStart))
+		}
 		if readErr != nil {
 			return key, readErr
 		}
 		defer clear(raw)
+		commitStart := time.Now()
 		err = s.protection.GuardMany([]string{request.URI, response.EffectiveURI}, func() error {
 			var e error
 			hash, e = s.ObjectStore.Put(key, bytes.NewReader(raw))
 			return e
 		})
+		if s.flow != nil {
+			s.flow.Measure("object_commit", time.Since(commitStart))
+		}
 	} else {
 		hash, err = s.ObjectStore.Put(key, source)
 	}
@@ -364,6 +378,11 @@ func classifyResponse(r *message.FetcherResponse) {
 		}
 		text := strings.ToLower(r.Error)
 		switch {
+		case strings.Contains(text, "report storage:"):
+			// Reporting runs locally after transport headers. Its deadline is
+			// not a destination timeout; retain durable retry handling.
+			r.FailureClass = "storage"
+			r.Retryable = true
 		case strings.Contains(text, "file extension excluded"):
 			r.FailureClass = "excluded"
 		case strings.Contains(text, "outside"), strings.Contains(text, "excluded"), strings.Contains(text, "robots disallows"), strings.Contains(text, "invalid http"), strings.Contains(text, "configured size limit"):

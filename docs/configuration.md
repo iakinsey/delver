@@ -51,6 +51,7 @@ Every resource has `name`, `type`, and a `parameters` object.
 
 | Type | Parameters |
 | --- | --- |
+| `origin_frontier` | Resident request queue used by new guided runs. Required `path`; four physical shards by default. `cache_budget_mb` defaults to 64, range 16–1024 MiB, shared across shards. The guided compiler supplies traversal, retention, revisit and capacity settings. See the [resident frontier reference](../originfrontier/README.md). |
 | `crawl_queue` | Required `path`, `crawl_id`; `max_attempts` defaults to 3; `recrawl_after` defaults to disabled; `cache_budget_mb` defaults to 64, range 16–1024 MiB. The budget bounds read-cache capacity; write buffers retain the existing transaction-size limit. Accepts only fetch requests. Exact persistent deduplication. |
 | `file_queue` | Required `name`, `path`, `dlq_path` (distinct); optional `max_poll_delay_ms`, `max_size` (0 = unlimited), `max_attempts` (factory default 3), `reset` (enable claimed-record recovery), `resilient` (factory default true). Lower numeric priority runs first. |
 | `channel_queue` | No parameters. Unbuffered transient queue, no retry persistence. |
@@ -61,9 +62,15 @@ Every resource has `name`, `type`, and a `parameters` object.
 | `bloom_filter` | Positive `max_n`, probability `0 < p < 1`. In-memory approximate membership. |
 | `rolling_bloom_filter` | `max_n`, `p`, positive `bloom_count`, optional `path`, `save_interval`. Persists every retained generation. |
 
-Use `crawl_queue` for request deduplication. Bloom filters are opt-in approximations: false positives can omit unseen pages. `p: 0.001` is a reasonable example; `p: 1` is invalid.
+Custom pipelines can retain `crawl_queue` for request deduplication; new guided
+runs use `origin_frontier`. Existing saved runs retain their configured backend.
+Bloom filters are opt-in approximations: false positives can omit unseen pages.
+`p: 0.001` is a reasonable example; `p: 1` is invalid.
 
-A queue directory has one exclusive consumer owner. Do not share file or Badger directories between processes. The runtime starts queue pumps for configured worker inboxes; terminal output queues remain readable without a consumer claiming their records.
+A queue directory has one exclusive consumer owner. Do not share file, Badger or
+Pebble directories between processes. The runtime starts queue pumps for
+configured worker inboxes; terminal output queues remain readable without a
+consumer claiming their records.
 
 ## Workers
 

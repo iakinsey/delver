@@ -5,6 +5,10 @@ import (
 	"github.com/iakinsey/delver/types"
 )
 
+// ReferencedObjectsInPayload shares the ordinary durable-queue envelope scan
+// with optional native stores. It inspects message metadata, never object data.
+func ReferencedObjectsInPayload(data []byte) ([]types.UUID, error) { return objectReferences(data) }
+
 func objectReferences(data []byte) ([]types.UUID, error) {
 	var value interface{}
 	if err := json.Unmarshal(data, &value); err != nil {

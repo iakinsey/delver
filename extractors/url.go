@@ -96,7 +96,7 @@ func (s *urlExtractor) PerformContext(ctx context.Context, f *os.File, c message
 	}
 	if structure != nil {
 		cache.Lock()
-		cache.structure, cache.uri = structure, c.URI
+		cache.structure, cache.uri = structure, origin
 		cache.Unlock()
 	}
 	return result, nil

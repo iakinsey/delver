@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"compress/zlib"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"github.com/golang/snappy"
 	"hash/crc32"
 	"io"
+	"strings"
 	"sync"
 )
 
@@ -84,6 +86,16 @@ func decodeFamily(raw []byte) ([]byte, error) {
 	return out, nil
 }
 func decodeStored(key string, raw []byte) ([]byte, error) {
+	if compactTrapEncoding(raw) {
+		if !strings.HasPrefix(key, "trap/family/") {
+			return nil, fmt.Errorf("compact trap encoding at unsupported destination")
+		}
+		f, err := decodeCompactTrapFamily(raw)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(f)
+	}
 	if familyKey(key) {
 		return decodeFamily(raw)
 	}

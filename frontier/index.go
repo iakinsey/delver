@@ -29,6 +29,30 @@ func schedulingKeys(c Candidate) []string {
 	return keys
 }
 func schedule(tx *badger.Txn, c Candidate, remove bool) error {
+	return scheduleWithSpans(tx, c, remove, nil)
+}
+func (s *Store) schedule(tx *badger.Txn, c Candidate, remove bool) error {
+	if s.originCatalogSelected.Load() && !s.originCatalogRestoring.Load() {
+		// The ready-origin catalog owns scheduling after activation. Remove
+		// surviving legacy references when their original work changes, but do
+		// not create a second set of URL-sized indexes for newly admitted work.
+		if !remove {
+			return nil
+		}
+		for _, key := range schedulingKeys(c) {
+			if _, err := tx.Get([]byte(key)); err == nil {
+				if err := tx.Delete([]byte(key)); err != nil {
+					return err
+				}
+			} else if err != badger.ErrKeyNotFound {
+				return err
+			}
+		}
+		return nil
+	}
+	return scheduleWithSpans(tx, c, remove, s)
+}
+func scheduleWithSpans(tx *badger.Txn, c Candidate, remove bool, owner *Store) error {
 	for _, k := range schedulingKeys(c) {
 		var err error
 		if remove {
@@ -39,14 +63,20 @@ func schedule(tx *badger.Txn, c Candidate, remove bool) error {
 		if err != nil {
 			return err
 		}
+		if !remove && owner != nil {
+			owner.noteSchedulingKey(k)
+		}
 	}
 	return nil
 }
 
 // Candidates uses strategy-specific indexes; completed history is never visited.
 func (s *Store) Candidates(ctx context.Context, strategy, lastHost string, limit int) ([]Candidate, error) {
+	if s.originCatalogSelected.Load() {
+		return s.originCandidateWindow(ctx, strategy, lastHost, limit)
+	}
 	if s.hasRepeated.Load() {
-		page, err := s.ScanCandidates(ctx, strategy, ScanCursor{}, limit)
+		page, err := s.scanRepeatedCandidates(ctx, strategy, ScanCursor{}, limit, false)
 		return page.Candidates, err
 	}
 	out := []Candidate{}
@@ -63,7 +93,7 @@ func (s *Store) Candidates(ctx context.Context, strategy, lastHost string, limit
 				return err
 			}
 			var c Candidate
-			if err := read(tx, "u/"+uri, &c); err != nil {
+			if err := s.readCandidate(tx, uri, &c); err != nil {
 				reserved.Close()
 				return err
 			}
@@ -94,7 +124,7 @@ func (s *Store) Candidates(ctx context.Context, strategy, lastHost string, limit
 					continue
 				}
 				var c Candidate
-				if err := read(tx, "u/"+uri, &c); err != nil {
+				if err := s.readCandidate(tx, uri, &c); err != nil {
 					retry.Close()
 					return err
 				}
@@ -134,7 +164,7 @@ func (s *Store) Candidates(ctx context.Context, strategy, lastHost string, limit
 					return err
 				}
 				var c Candidate
-				if err := read(tx, "u/"+uri, &c); err != nil {
+				if err := s.readCandidate(tx, uri, &c); err != nil {
 					return err
 				}
 				if !seen[uri] {
@@ -178,7 +208,7 @@ func (s *Store) Candidates(ctx context.Context, strategy, lastHost string, limit
 					continue
 				}
 				var c Candidate
-				if err := read(tx, "u/"+uri, &c); err != nil {
+				if err := s.readCandidate(tx, uri, &c); err != nil {
 					return err
 				}
 				out = append(out, c)

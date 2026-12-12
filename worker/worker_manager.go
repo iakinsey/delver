@@ -122,10 +122,10 @@ func (s *workerManager) Start() {
 			}
 			sink.IncrCounter([]string{s.workerName, "message", "in"}, 1)
 			start := time.Now().UnixMilli()
-			outputs, err := s.process(message)
+			outputs, committed, err := s.processDelivery(message, true)
 			end := time.Now().UnixMilli()
 			sink.AddSample([]string{s.workerName, "duration", "millisecond"}, float32(end-start))
-			if err == nil {
+			if err == nil && !committed {
 				for _, output := range outputs {
 					if err = s.put(output); err != nil {
 						break
@@ -146,7 +146,10 @@ func (s *workerManager) Start() {
 				message.LastError = ""
 			}
 			processingSucceeded := err == nil
-			transactionErr := s.inbox.EndTransaction(message, processingSucceeded)
+			var transactionErr error
+			if !committed {
+				transactionErr = s.inbox.EndTransaction(message, processingSucceeded)
+			}
 			if transactionErr != nil {
 				err = transactionErr
 				sink.IncrCounter([]string{s.workerName, "inbox", "transaction", "error"}, 1)
@@ -268,7 +271,11 @@ func (s *workerManager) put(msg types.Message) error {
 	return s.outbox.Put(msg, s.priority)
 }
 
-func (s *workerManager) process(input types.Message) (outputsResult []types.Message, processErr error) {
+func (s *workerManager) process(input types.Message) ([]types.Message, error) {
+	outputs, _, err := s.processDelivery(input, false)
+	return outputs, err
+}
+func (s *workerManager) processDelivery(input types.Message, native bool) (outputsResult []types.Message, committed bool, processErr error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			outputsResult = nil
@@ -278,8 +285,19 @@ func (s *workerManager) process(input types.Message) (outputsResult []types.Mess
 	store, staged := s.inbox.(queue.OutputStore)
 	if staged {
 		outputs, found, err := store.LoadOutputs(input)
-		if err != nil || found {
-			return outputs, err
+		if err != nil {
+			return outputs, false, err
+		}
+		if found {
+			if native {
+				if transfer, ok := s.inbox.(queue.AtomicDelivery); ok {
+					done, err := transfer.CommitDelivery(s.ctx, input, outputs, s.outbox, s.priority)
+					if done || err != nil {
+						return outputs, done, err
+					}
+				}
+			}
+			return outputs, false, nil
 		}
 	}
 	var result interface{}
@@ -290,7 +308,7 @@ func (s *workerManager) process(input types.Message) (outputsResult []types.Mess
 		result, err = s.worker.OnMessage(input)
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	outputs := []types.Message{}
 	if result != nil {
@@ -303,11 +321,11 @@ func (s *workerManager) process(input types.Message) (outputsResult []types.Mess
 			if !ok {
 				kind, err := message.GetMessageTypeMapping(value)
 				if err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				data, err := json.Marshal(value)
 				if err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				output = types.Message{MessageType: kind, Message: data}
 			}
@@ -318,14 +336,22 @@ func (s *workerManager) process(input types.Message) (outputsResult []types.Mess
 		}
 	}
 	if len(outputs) > 0 && s.outbox == nil {
-		return nil, fmt.Errorf("%s requires outbox", s.workerName)
+		return nil, false, fmt.Errorf("%s requires outbox", s.workerName)
+	}
+	if native {
+		if transfer, ok := s.inbox.(queue.AtomicDelivery); ok {
+			done, err := transfer.CommitDelivery(s.ctx, input, outputs, s.outbox, s.priority)
+			if done || err != nil {
+				return outputs, done, err
+			}
+		}
 	}
 	if staged {
 		if err = store.SaveOutputs(input, outputs); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
-	return outputs, nil
+	return outputs, false, nil
 }
 
 func workerTypeName(w Worker) string {

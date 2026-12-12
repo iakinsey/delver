@@ -56,6 +56,10 @@ func (s *Store) topology(ctx context.Context) (*topology, error) {
 }
 
 func (s *Store) filteredTopology(ctx context.Context, excluded []string) (g *topology, err error) {
+	if err := s.policy.HealthError(); err != nil {
+		return nil, err
+	}
+	digest, blocked := s.policy.DestinationHostFilter()
 	filter := make(map[string]bool, len(excluded))
 	keys := make([]string, 0, len(excluded))
 	for _, value := range excluded {
@@ -65,9 +69,12 @@ func (s *Store) filteredTopology(ctx context.Context, excluded []string) (g *top
 		}
 	}
 	cacheKey := s.path
+	if digest != "" {
+		cacheKey = filepath.Join(cacheKey, "policy-"+digest)
+	}
 	if len(keys) > 0 {
 		sort.Strings(keys)
-		cacheKey = filepath.Join(s.path, fmt.Sprintf("visible-%x", sha256.Sum256([]byte(strings.Join(keys, "\x00")))))
+		cacheKey = filepath.Join(cacheKey, fmt.Sprintf("visible-%x", sha256.Sum256([]byte(strings.Join(keys, "\x00")))))
 	}
 	counts, err := s.Counts(ctx)
 	if err != nil {
@@ -105,7 +112,7 @@ func (s *Store) filteredTopology(ctx context.Context, excluded []string) (g *top
 			rows.Close()
 			return nil, err
 		}
-		if len(filter) > 0 && filter[site.Key(h.Name)] {
+		if (blocked != nil && blocked(h.Name)) || len(filter) > 0 && filter[site.Key(h.Name)] {
 			g.hiddenHosts++
 			continue
 		}
@@ -375,8 +382,17 @@ func (g *topology) anchors(root int64, dist map[int64]int, parent map[int64]int6
 	}
 	return selected
 }
-func (s *Store) Graph(ctx context.Context, o GraphOptions) (GraphView, error) {
-	v := GraphView{Nodes: []GraphNode{}, Edges: []GraphEdge{}}
+func (s *Store) Graph(ctx context.Context, o GraphOptions) (v GraphView, err error) {
+	digest := s.policy.DestinationDigest()
+	defer func() {
+		if err == nil {
+			err = s.policy.GuardDestinationDigest(digest, func() error { return nil })
+			if err != nil {
+				v = GraphView{}
+			}
+		}
+	}()
+	v = GraphView{Nodes: []GraphNode{}, Edges: []GraphEdge{}}
 	if e := o.validate(); e != nil {
 		return v, e
 	}

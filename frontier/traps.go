@@ -2,7 +2,6 @@ package frontier
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"github.com/dgraph-io/badger/v3"
@@ -14,39 +13,9 @@ import (
 	"time"
 )
 
-type TrapMeasurement struct {
-	CrossSiteLinks float64 `json:"cross_site_links"`
-	FreshLinks     float64 `json:"fresh_links"`
-	Site           string  `json:"site"`
-	URI            string  `json:"uri"`
-	Redundancy     float64 `json:"redundancy"`
-	Novelty        float64 `json:"novelty"`
-	Links          int     `json:"links"`
-}
-type TrapFamily struct {
-	SitePatterns map[string][]uint64 `json:"site_patterns"`
-	URLs         []uint64            `json:"urls"`
-	ID           string              `json:"id"`
-	Signature    []uint64            `json:"signature"`
-	Observations []TrapMeasurement   `json:"observations"`
-	Patterns     []uint64            `json:"patterns"`
-	Destinations []string            `json:"destinations"`
-}
-type TrapDecision struct {
-	Gateway        *GatewayCluster `json:"gateway,omitempty"`
-	CrossSiteLinks float64         `json:"cross_site_links"`
-	FreshLinks     float64         `json:"fresh_links"`
-	Site           string          `json:"site"`
-	Family         string          `json:"family"`
-	At             time.Time       `json:"at"`
-	Samples        int             `json:"samples"`
-	Sites          int             `json:"sites"`
-	Similarity     float64         `json:"similarity"`
-	Redundancy     float64         `json:"redundancy"`
-	Novelty        float64         `json:"novelty"`
-	Reason         string          `json:"reason"`
-	Settings       trap.Settings   `json:"settings"`
-}
+type TrapMeasurement = trap.Measurement
+type TrapFamily = trap.Family
+type TrapDecision = trap.Decision
 
 func (s *Store) ObserveTrap(ctx context.Context, o trap.Observation) (bool, error) {
 	p := s.params.Traps
@@ -73,7 +42,16 @@ func (s *Store) ObserveTrap(ctx context.Context, o trap.Observation) (bool, erro
 		blocked, e = s.observeTrap(ctx, o)
 		return e
 	})
+	if err == nil && s.evidenceOwnerEnabled.Load() {
+		s.refreshOriginReadView()
+	}
 	return blocked, err
+}
+
+// Scoring needs only identity and structure. Decode evidence only for the winner;
+// a single candidate keeps the original one-read path. All reads share the transaction.
+func closestTrapFamily(tx *badger.Txn, candidates map[string]bool, signature []uint64, minimum float64) (TrapFamily, float64, error) {
+	return (EvidenceAnalyzer{}).ClosestTrapFamily(&badgerEvidenceTransaction{tx: tx}, candidates, signature, minimum)
 }
 
 func (s *Store) observeTrap(ctx context.Context, o trap.Observation) (bool, error) {
@@ -84,173 +62,36 @@ func (s *Store) observeTrap(ctx context.Context, o trap.Observation) (bool, erro
 	if e := ctx.Err(); e != nil {
 		return false, e
 	}
-	blocked := false
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	e := s.update(func(tx *badger.Txn) error {
-		if _, e := tx.Get([]byte("trap/allow/" + o.Site)); e == nil {
-			return nil
-		}
-		if _, e := tx.Get([]byte("trap/blocked/" + o.Site)); e == nil {
-			blocked = true
-			return nil
-		} else if e != badger.ErrKeyNotFound {
-			return e
-		}
-		candidates, err := structureCandidates(tx, "trap/band/", o.Signature)
-		if err != nil {
-			return err
-		}
-		family := TrapFamily{}
-		similarity := float64(0)
-		for id := range candidates {
-			var f TrapFamily
-			if e := read(tx, "trap/family/"+id, &f); e != nil {
-				return e
-			}
-			score := trap.Similarity(o.Signature, f.Signature)
-			if score >= p.Similarity && (score > similarity || score == similarity && id < family.ID) {
-				family = f
-				similarity = score
-			}
-		}
-		if family.ID == "" {
-			// Sparse pages cannot seed a link-network suspicion. Once a family is
-			// under observation, sparse pages still reset its consecutive evidence.
-			if o.Links < p.MinimumLinks {
-				return nil
-			}
-			raw, _ := json.Marshal(o.Signature)
-			digest := sha256.Sum256(raw)
-			family = TrapFamily{ID: fmt.Sprintf("%x", digest[:12]), Signature: o.Signature}
-			similarity = 1
-			for band := 0; band < 16; band++ {
-				key := fmt.Sprintf("trap/band/%02d/%016x%016x%016x%016x/%s", band, o.Signature[band*4], o.Signature[band*4+1], o.Signature[band*4+2], o.Signature[band*4+3], family.ID)
-				if e := write(tx, key, true); e != nil {
-					return e
-				}
-			}
-		}
-		patterns := map[uint64]bool{}
-		for _, v := range family.Patterns {
-			patterns[v] = true
-		}
-		destinations := map[string]bool{}
-		for _, v := range family.Destinations {
-			destinations[v] = true
-		}
-		if family.SitePatterns == nil {
-			family.SitePatterns = map[string][]uint64{}
-		}
-		localPatterns := map[uint64]bool{}
-		for _, v := range family.SitePatterns[o.Site] {
-			localPatterns[v] = true
-		}
-		repeat, newSites, newPatterns := 0, 0, 0
-		for _, v := range o.Patterns {
-			if patterns[v] {
-				repeat++
-			}
-			if !localPatterns[v] {
-				newPatterns++
-			}
-			if !localPatterns[v] {
-				family.SitePatterns[o.Site] = append(family.SitePatterns[o.Site], v)
-			}
-			if !patterns[v] {
-				family.Patterns = append(family.Patterns, v)
-			}
-			localPatterns[v] = true
-			patterns[v] = true
-		}
-		for _, v := range o.Destinations {
-			if !destinations[v] {
-				newSites++
-				family.Destinations = append(family.Destinations, v)
-			}
-			destinations[v] = true
-		}
-		if n := len(family.SitePatterns[o.Site]); n > 4096 {
-			family.SitePatterns[o.Site] = family.SitePatterns[o.Site][n-4096:]
-		}
-		redundancy := float64(repeat) / float64(max(1, len(o.Patterns)))
-		novelty := float64(newSites+newPatterns) / float64(max(1, len(o.Targets)+len(o.Patterns)))
-		urls := map[uint64]bool{}
-		for _, v := range family.URLs {
-			urls[v] = true
-		}
-		fresh := 0
-		for _, v := range o.Targets {
-			if !urls[v] {
-				fresh++
-				urls[v] = true
-				family.URLs = append(family.URLs, v)
-			}
-		}
-		freshLinks := float64(fresh) / float64(max(1, len(o.Targets)))
-		if len(family.URLs) > 4096 {
-			family.URLs = family.URLs[len(family.URLs)-4096:]
-		}
+	// Serialize observations, but leave family decoding and scoring outside the
+	// publication writer lock. Commit still joins the authoritative writer path;
+	// concurrent restoration or purge invalidates this snapshot and is retried.
+	s.trapMu.Lock()
+	defer s.trapMu.Unlock()
+	blocked, changed := false, false
 
-		measurement := TrapMeasurement{CrossSiteLinks: o.CrossSiteLinks, Site: o.Site, URI: o.URI, Redundancy: redundancy, Novelty: novelty, Links: o.Links, FreshLinks: freshLinks}
-		family.Observations = append(family.Observations, measurement)
-		// Cap both per-site and family samples, retaining newest observations.
-		counts := map[string]int{}
-		kept := []TrapMeasurement{}
-		for n := len(family.Observations) - 1; n >= 0 && len(kept) < p.FamilyWindow; n-- {
-			v := family.Observations[n]
-			if counts[v.Site] >= p.SiteWindow {
-				continue
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		started := time.Now()
+		blocked, changed = false, false
+		tx := s.db.NewTransaction(true)
+		err := s.prepareTrapMutation(tx, o, &blocked, &changed)
+		if err == nil && changed {
+			s.mu.Lock()
+			err = ctx.Err()
+			if err == nil {
+				err = tx.Commit()
 			}
-			counts[v.Site]++
-			kept = append(kept, v)
+			s.mu.Unlock()
 		}
-		for a, b := 0, len(kept)-1; a < b; a, b = a+1, b-1 {
-			kept[a], kept[b] = kept[b], kept[a]
+		tx.Discard()
+		s.measure(started, err)
+		if err == badger.ErrConflict {
+			continue
 		}
-		family.Observations = kept
-		for key := range family.SitePatterns {
-			if counts[key] == 0 {
-				delete(family.SitePatterns, key)
-			}
-		}
-		// Bounded history for novelty, independent of hostname spelling/order.
-		if n := len(family.Patterns); n > 4096 {
-			family.Patterns = family.Patterns[n-4096:]
-		}
-		if n := len(family.Destinations); n > 4096 {
-			family.Destinations = family.Destinations[n-4096:]
-		}
-		qualified := map[string]int{}
-		eligibleSites := map[string]bool{}
-		for _, v := range kept {
-			if v.Redundancy >= p.Redundancy && v.Novelty <= p.Novelty && v.Links >= p.MinimumLinks && v.FreshLinks >= p.FreshLinks && v.CrossSiteLinks >= p.CrossSiteLinks {
-				qualified[v.Site]++
-			} else {
-				qualified[v.Site] = 0
-				delete(eligibleSites, v.Site)
-			}
-			if qualified[v.Site] >= 2*p.MinimumSamples {
-				eligibleSites[v.Site] = true
-			}
-		}
-		if len(eligibleSites) >= 3 && p.Automatic {
-			for key := range eligibleSites {
-				if _, e := tx.Get([]byte("trap/allow/" + key)); e == nil {
-					continue
-				}
-				decision := TrapDecision{CrossSiteLinks: o.CrossSiteLinks, FreshLinks: freshLinks, Site: key, Family: family.ID, At: time.Now().UTC(), Samples: qualified[key], Sites: len(eligibleSites), Similarity: similarity, Redundancy: redundancy, Novelty: novelty, Reason: "repeated_structure_and_discovery_with_low_novelty", Settings: *p}
-				if e := write(tx, "trap/blocked/"+key, decision); e != nil {
-					return e
-				}
-				if key == o.Site {
-					blocked = true
-				}
-			}
-		}
-		return write(tx, "trap/family/"+family.ID, family)
-	})
-	return blocked, e
+		return blocked, err
+	}
 }
 func (s *Store) TrapDecisions(ctx context.Context) ([]TrapDecision, error) {
 	out := []TrapDecision{}
@@ -280,6 +121,13 @@ func (s *Store) TrapDecisions(ctx context.Context) ([]TrapDecision, error) {
 	})
 	return out, e
 }
+
+// prepareTrapMutation scores and stages evidence in the caller's transaction.
+// Its caller keeps expensive preparation outside publication writer ownership.
+func (s *Store) prepareTrapMutation(tx *badger.Txn, o trap.Observation, blocked, changed *bool, caches ...*structureLookupCache) error {
+	return s.evidenceAnalyzer().PrepareTrap(s.detectorTransaction(tx, caches...), o, blocked, changed)
+}
+
 func (s *Store) trapBlocked(tx *badger.Txn, raw string) bool {
 	if _, e := tx.Get([]byte("trap/allow/" + site.Key(raw))); e == nil {
 		return false
@@ -289,55 +137,102 @@ func (s *Store) trapBlocked(tx *badger.Txn, raw string) bool {
 }
 
 func (s *Store) ParkTraps(ctx context.Context, cs []Candidate) error {
+	if len(cs) == 0 {
+		return ctx.Err()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, candidate := range cs {
 		if e := ctx.Err(); e != nil {
 			return e
 		}
-		if e := s.update(func(tx *badger.Txn) error {
-			var c Candidate
-			if e := read(tx, "u/"+candidate.Request.URI, &c); e == badger.ErrKeyNotFound {
-				return nil
-			} else if e != nil {
-				return e
-			}
-			if (c.State != "pending" && c.State != "reserved") || !s.trapBlocked(tx, c.Request.URI) {
-				return nil
-			}
-			if c.State == "reserved" {
-				if e := tx.Delete([]byte(fmt.Sprintf("reserved/%020d/%s", c.Sequence, c.Request.URI))); e != nil {
-					return e
-				}
-				if e := increment(tx, "meta/reserved", -1); e != nil {
-					return e
-				}
-			}
-			if e := schedule(tx, c, true); e != nil {
-				return e
-			}
-			if e := tx.Delete([]byte(index(c))); e != nil {
-				return e
-			}
-			if e := increment(tx, "meta/pending", -1); e != nil {
-				return e
-			}
-			if e := increment(tx, "site_pending/"+site.Key(c.Request.Host), -1); e != nil {
-				return e
-			}
-			if e := increment(tx, "meta/trap_parked", 1); e != nil {
-				return e
-			}
-			c.State = "trap_parked"
-			if e := write(tx, "u/"+c.Request.URI, c); e != nil {
-				return e
-			}
-			return write(tx, fmt.Sprintf("trap/parked/%s/%020d/%s", site.Key(c.Request.Host), c.Sequence, c.Request.URI), c.Request.URI)
-		}); e != nil {
+		if e := s.update(func(tx *badger.Txn) error { return s.parkTrapTx(tx, candidate) }); e != nil {
 			return e
 		}
 	}
 	return nil
+}
+
+// Native selection collects bounded parking work while still reaching ready
+// sites. Commit its state changes together; never pay one sync per excluded URL.
+func (s *Store) ParkOriginTraps(ctx context.Context, cs []Candidate) error {
+	if !s.originCatalogSelected.Load() {
+		return s.ParkTraps(ctx, cs)
+	}
+	for start := 0; start < len(cs); start += 128 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		err := s.parkOriginTrapBatch(ctx, cs[start:min(start+128, len(cs))])
+		s.mu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (s *Store) parkOriginTrapBatch(ctx context.Context, cs []Candidate) error {
+	err := s.update(func(tx *badger.Txn) error {
+		for _, c := range cs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := s.parkTrapTx(tx, c); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err == badger.ErrTxnTooBig && len(cs) > 1 {
+		half := len(cs) / 2
+		if err := s.parkOriginTrapBatch(ctx, cs[:half]); err != nil {
+			return err
+		}
+		return s.parkOriginTrapBatch(ctx, cs[half:])
+	}
+	return err
+}
+
+func (s *Store) parkTrapTx(tx *badger.Txn, candidate Candidate) error {
+	var c Candidate
+	if e := s.readCandidate(tx, candidate.Request.URI, &c); e == badger.ErrKeyNotFound {
+		return nil
+	} else if e != nil {
+		return e
+	}
+	if (c.State != "pending" && c.State != "reserved") || !s.trapBlocked(tx, c.Request.URI) {
+		return nil
+	}
+	if c.State == "reserved" {
+		if e := tx.Delete([]byte(fmt.Sprintf("reserved/%020d/%s", c.Sequence, c.Request.URI))); e != nil {
+			return e
+		}
+		if e := increment(tx, "meta/reserved", -1); e != nil {
+			return e
+		}
+	}
+	if e := s.schedule(tx, c, true); e != nil {
+		return e
+	}
+	if e := tx.Delete([]byte(index(c))); e != nil {
+		return e
+	}
+	if e := increment(tx, "meta/pending", -1); e != nil {
+		return e
+	}
+	if e := increment(tx, "site_pending/"+site.Key(c.Request.Host), -1); e != nil {
+		return e
+	}
+	if e := increment(tx, "meta/trap_parked", 1); e != nil {
+		return e
+	}
+	c.State = "trap_parked"
+	if e := s.writeCandidate(tx, c); e != nil {
+		return e
+	}
+	return write(tx, fmt.Sprintf("trap/parked/%s/%020d/%s", site.Key(c.Request.Host), c.Sequence, c.Request.URI), c.Request.URI)
 }
 func (s *Store) RestoreTrap(ctx context.Context, key string) error {
 	if e := ctx.Err(); e != nil {
@@ -375,6 +270,48 @@ func (s *Store) RestoreTrap(ctx context.Context, key string) error {
 }
 
 func (s *Store) DrainParked(ctx context.Context, limit int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if limit < 1 {
+		return fmt.Errorf("parked scan limit must be positive")
+	}
+	if s.originCatalogSelected.Load() {
+		empty := false
+		if err := s.boundedReadView(func(tx *badger.Txn) error {
+			var count int64
+			if err := read(tx, "meta/trap_parked", &count); err == nil {
+				if count < 0 {
+					return fmt.Errorf("invalid parked work count")
+				}
+				empty = count == 0
+				return nil
+			} else if err != badger.ErrKeyNotFound {
+				return err
+			}
+			// Legacy stores without a counter must not lose old work. Peek
+			// physical keys instead of silently scanning deleted histories.
+			empty = true
+			for _, prefix := range []string{"trap/parked/", "trap/staged/"} {
+				opts := badger.DefaultIteratorOptions
+				opts.Prefix, opts.AllVersions, opts.PrefetchValues = []byte(prefix), true, false
+				it := tx.NewIterator(opts)
+				it.Seek(opts.Prefix)
+				have := it.ValidForPrefix(opts.Prefix)
+				it.Close()
+				if have {
+					empty = false
+					break
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if empty {
+			return nil
+		}
+	}
 	if err := s.drainParkedDiscoveries(ctx, limit); err != nil {
 		return err
 	}
@@ -386,22 +323,30 @@ func (s *Store) DrainParked(ctx context.Context, limit int) error {
 	cursor := ""
 	last := ""
 	inspected := 0
-	if e := s.view(func(tx *badger.Txn) error {
+	if e := s.boundedReadView(func(tx *badger.Txn) error {
 		if e := read(tx, "meta/park_cursor", &cursor); e != nil && e != badger.ErrKeyNotFound {
 			return e
 		}
 		opts := badger.DefaultIteratorOptions
 		opts.PrefetchValues = false
+		opts.AllVersions = true
+		opts.Prefix = []byte("trap/parked/")
 		it := tx.NewIterator(opts)
 		defer it.Close()
 		scan := func(start, stop string) error {
-			for it.Seek([]byte(start)); it.ValidForPrefix([]byte("trap/parked/")) && inspected < limit; it.Next() {
+			for it.Seek([]byte(start)); it.ValidForPrefix([]byte("trap/parked/")) && inspected < limit; nextPhysicalKey(it, string(it.Item().Key())) {
 				key := string(it.Item().Key())
 				if stop != "" && key >= stop {
 					break
 				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				last = key
 				inspected++
+				if it.Item().IsDeletedOrExpired() {
+					continue
+				}
 				var uri string
 				if e := read(tx, key, &uri); e != nil {
 					return e
@@ -452,7 +397,7 @@ func (s *Store) DrainParked(ctx context.Context, limit int) error {
 		s.mu.Lock()
 		e := s.update(func(tx *badger.Txn) error {
 			var c Candidate
-			if e := read(tx, "u/"+r.uri, &c); e == badger.ErrKeyNotFound {
+			if e := s.readCandidate(tx, r.uri, &c); e == badger.ErrKeyNotFound {
 				return tx.Delete([]byte(r.key))
 			} else if e != nil {
 				return e
@@ -472,10 +417,10 @@ func (s *Store) DrainParked(ctx context.Context, limit int) error {
 				return e
 			}
 			c.State = "pending"
-			if e := write(tx, "u/"+r.uri, c); e != nil {
+			if e := s.writeCandidate(tx, c); e != nil {
 				return e
 			}
-			if e := schedule(tx, c, false); e != nil {
+			if e := s.schedule(tx, c, false); e != nil {
 				return e
 			}
 			if e := write(tx, index(c), r.uri); e != nil {
@@ -508,6 +453,24 @@ func (s *Store) drainParkedDiscoveries(ctx context.Context, limit int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if s.originCatalogSelected.Load() {
+		present := false
+		if err := s.boundedReadView(func(tx *badger.Txn) error {
+			opts := badger.DefaultIteratorOptions
+			opts.Prefix, opts.AllVersions, opts.PrefetchValues = []byte("trap/staged/"), true, false
+			it := tx.NewIterator(opts)
+			defer it.Close()
+			it.Seek(opts.Prefix)
+			present = it.ValidForPrefix(opts.Prefix)
+			return nil
+		}); err != nil {
+			return err
+		}
+		if !present {
+			return nil
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.updateBoundedParkedDiscoveries(ctx, limit)
@@ -524,16 +487,24 @@ func (s *Store) updateBoundedParkedDiscoveries(ctx context.Context, limit int) e
 		inspected := 0
 		options := badger.DefaultIteratorOptions
 		options.PrefetchValues = false
+		options.AllVersions = true
+		options.Prefix = []byte("trap/staged/")
 		it := tx.NewIterator(options)
 		defer it.Close()
 		scan := func(start, stop string) error {
-			for it.Seek([]byte(start)); it.ValidForPrefix([]byte("trap/staged/")) && inspected < n; it.Next() {
+			for it.Seek([]byte(start)); it.ValidForPrefix([]byte("trap/staged/")) && inspected < n; nextPhysicalKey(it, string(it.Item().Key())) {
 				key := string(it.Item().Key())
 				if stop != "" && key >= stop {
 					break
 				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				last = key
 				inspected++
+				if it.Item().IsDeletedOrExpired() {
+					continue
+				}
 				var request message.FetcherRequest
 				if err := read(tx, key, &request); err != nil {
 					return err
@@ -541,6 +512,14 @@ func (s *Store) updateBoundedParkedDiscoveries(ctx context.Context, limit int) e
 				if s.trapBlocked(tx, request.URI) {
 					continue
 				}
+				if err := s.policy.Check(request.URI); err == protection.ErrBlocked {
+					continue
+				} else if err != nil {
+					return err
+				}
+				clearProtectedRequestReferences(&request, func(uri string) bool {
+					return s.policy.Check(uri) == protection.ErrBlocked
+				})
 				original, err := parkedDiscoveryKey(key)
 				if err != nil {
 					return err

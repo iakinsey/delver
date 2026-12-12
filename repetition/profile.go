@@ -153,12 +153,7 @@ func Build(c message.CompositeAnalysis, links []string, s Settings) (Profile, st
 		return p, "destinations_unavailable"
 	}
 	text = strings.ToLower(norm.NFKC.String(text))
-	text = addresses.ReplaceAllStringFunc(text, func(v string) string {
-		if strings.HasPrefix(v, "http://") || strings.HasPrefix(v, "https://") || hosts[site.Key(strings.TrimSuffix(v, "."))] {
-			return " address "
-		}
-		return v
-	})
+	text = replaceProfileAddresses(text, hosts)
 	words := strings.FieldsFunc(text, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
 	if len(words) < 5 {
 		return p, "insufficient_text"

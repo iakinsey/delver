@@ -18,9 +18,20 @@ export function ExpertStorage({
     return null;
   }
   const resources = (document.resources || []).filter(
-      (r) => r.type === "frontier_store",
+      (r) => r.type === "frontier_store" || r.type === "origin_backlog",
     ),
-    sinks = (document.workers || []).filter((r) => r.type === "jsonl_sink");
+    writers = (document.workers || []).filter(
+      (r) => r.type === "jsonl_sink" || r.type === "frontier_next_processor",
+    ),
+    sinks = writers.filter(
+      (r) =>
+        r.type === "frontier_next_processor" ||
+        !writers.some(
+          (other) =>
+            other.type === "frontier_next_processor" &&
+            other.parameters?.path === r.parameters?.path,
+        ),
+    );
   function edit(kind, r, field, value) {
     setDraft((d) => ({
       ...d,
@@ -32,7 +43,10 @@ export function ExpertStorage({
             : { enabled: false, segment_bytes: 8388608 }),
           ...(kind === "reclamation"
             ? reclamationSettings(r.parameters?.reclamation)
-            : r.parameters?.[kind]),
+            : {
+                ...r.parameters?.history,
+                segment_bytes: r.parameters?.history?.segment_bytes || 8388608,
+              }),
           ...d[kind][r.name],
           [field]: value,
         },
@@ -131,8 +145,7 @@ export function ExpertStorage({
               max="64"
               value={
                 (draft.history[r.name]?.segment_bytes ??
-                  r.parameters?.history?.segment_bytes ??
-                  8388608) / 1048576
+                  (r.parameters?.history?.segment_bytes || 8388608)) / 1048576
               }
               onChange={(e) =>
                 edit(

@@ -37,7 +37,9 @@ for (const mobile of [false, true])
     const pipeline = await api(request, "pipeline", { crawl_id: record.id });
     expect(
       JSON.parse(pipeline.configuration_json).resources.find(
-        (r) => r.type === "crawl_queue",
+        (r) =>
+          r.name === "requests" &&
+          ["crawl_queue", "origin_frontier"].includes(r.type),
       ).parameters.cache_budget_mb,
     ).toBe(1024);
     const detail = await api(request, "detail", { crawl_id: record.id });
@@ -122,7 +124,9 @@ for (const mobile of [false, true])
     await expect(editor).toHaveValue(/9007199254740993123/);
     expect(
       JSON.parse(await editor.inputValue()).resources.find(
-        (r) => r.type === "crawl_queue",
+        (r) =>
+          r.name === "requests" &&
+          ["crawl_queue", "origin_frontier"].includes(r.type),
       ).parameters.cache_budget_mb,
     ).toBe(32);
     await page

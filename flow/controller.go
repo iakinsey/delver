@@ -6,6 +6,7 @@ import (
 	"math"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -27,11 +28,13 @@ type Pressure struct {
 	Health                  string                      `json:"health"`
 }
 type Histogram struct {
-	Count   int64   `json:"count"`
-	Mean    float64 `json:"mean_ms"`
-	P50     float64 `json:"p50_ms"`
-	P95     float64 `json:"p95_ms"`
-	Maximum float64 `json:"max_ms"`
+	Count          int64   `json:"count"`
+	Mean           float64 `json:"mean_ms"`
+	P50            float64 `json:"p50_ms"`
+	P95            float64 `json:"p95_ms"`
+	P99            float64 `json:"p99_ms"`
+	Maximum        float64 `json:"max_ms"`
+	SessionMaximum float64 `json:"session_max_ms"`
 }
 type Totals struct {
 	Attempts  int64 `json:"attempts"`
@@ -116,6 +119,7 @@ type Controller struct {
 	samples            map[string][]float64
 	sampleAt           map[string]int
 	counts             map[string]int64
+	sessionMaxima      map[string]float64
 	buckets            map[int64]Totals
 }
 type waiter struct {
@@ -181,7 +185,7 @@ func New(ctx context.Context, key string, p Policy, pressure func() Pressure, st
 		return nil, err
 	}
 	child, cancel := context.WithCancel(ctx)
-	c := &Controller{broker: brokerFrom(ctx), ctx: child, cancel: cancel, done: make(chan struct{}), lastSave: time.Now(), key: key, policy: p, effective: p.Concurrency, started: time.Now(), lastEval: time.Now(), pressureFn: pressure, counters: map[string]int64{}, frontierPrevious: map[string]int64{}, frontierBuckets: map[int64]map[string]int64{}, errors: map[string]int64{}, statuses: map[int]int64{}, samples: map[string][]float64{}, sampleAt: map[string]int{}, counts: map[string]int64{}, buckets: map[int64]Totals{}, reason: "capacity available"}
+	c := &Controller{broker: brokerFrom(ctx), ctx: child, cancel: cancel, done: make(chan struct{}), lastSave: time.Now(), key: key, policy: p, effective: p.Concurrency, started: time.Now(), lastEval: time.Now(), pressureFn: pressure, counters: map[string]int64{}, frontierPrevious: map[string]int64{}, frontierBuckets: map[int64]map[string]int64{}, errors: map[string]int64{}, statuses: map[int]int64{}, samples: map[string][]float64{}, sampleAt: map[string]int{}, counts: map[string]int64{}, sessionMaxima: map[string]float64{}, buckets: map[int64]Totals{}, reason: "capacity available"}
 	c.broker.mu.Lock()
 	if _, exists := c.broker.registered[key]; exists {
 		c.broker.mu.Unlock()
@@ -329,17 +333,73 @@ func (c *Controller) HostAdmissionDeferred() bool {
 	defer c.mu.Unlock()
 	return c.dispatch.HostDeferred > 0
 }
-func (c *Controller) Measure(name string, d time.Duration) {
+func measuredTimingName(name string) bool {
 	switch name {
-	case "attempt", "connect", "tls", "headers", "body", "execution_wait", "origin_wait", "inspection_wait", "storage", "queue_wait", "frontier_storage", "publication_reservation", "publication_enqueue", "publication_acknowledgment", "publisher_maintenance", "publisher_selection":
-	default:
+	case "frontier_lifecycle_maintenance", "frontier_projection_progress", "frontier_sql_checkpoint", "frontier_maintenance_pass", "frontier_legacy_handoff", "frontier_trap_analysis", "frontier_trap_lookup", "frontier_trap_decisions", "frontier_repeated_analysis", "frontier_repeated_prepare", "frontier_source_publication", "frontier_family_lookup", "frontier_family_reconciliation":
+		return true
+	case "frontier_completion_check":
+		return true
+	case "frontier_routing_pass", "frontier_routing_directory", "frontier_routing_age", "frontier_routing_completion_age", "frontier_routing_fresh_completion_age", "frontier_routing_prepare", "frontier_routing_target_commit", "frontier_routing_retire":
+		return true
+	case "frontier_discovery_filter", "frontier_discovery_filter_owner", "frontier_discovery_history", "frontier_cleanup_receipt_index":
+		return true
+	case "frontier_discovery_history_lookup", "frontier_discovery_history_remember", "frontier_history_hint_queue_wait", "frontier_history_hint_apply":
+		return true
+	case "frontier_routing_fact_probe", "frontier_routing_native_pass", "frontier_routing_noop_pass", "frontier_routing_read", "frontier_routing_replay_probe":
+		return true
+	case "frontier_report_projection_active", "frontier_legacy_reclamation":
+		return true
+	case "frontier_retirement_total", "frontier_retirement_wait", "frontier_retirement_service", "frontier_projection_commit", "frontier_projection_validate", "frontier_projection_policy_wait", "frontier_projection_writer_wait", "frontier_projection_statements", "frontier_projection_finish", "frontier_projection_cursor", "frontier_projection_read", "frontier_projection_packing", "frontier_projection_write", "frontier_projection_retire", "frontier_analysis_commit", "frontier_report_projection", "frontier_extraction", "frontier_result_write", "publisher_projection_read", "publisher_projection_decode", "publisher_projection_report", "publisher_projection_checkpoint_wait", "publisher_projection_checkpoint_commit":
+		return true
+	case "frontier_page_write_wait", "frontier_page_write_begin", "frontier_page_write_apply", "frontier_page_write_commit", "frontier_page_read", "frontier_page_outbox_read", "frontier_page_prepare", "frontier_page_owner", "frontier_queue_promotion", "frontier_queue_refill", "frontier_queue_capacity_wait", "frontier_queue_delivery", "delivery_transfer", "delivery_sync", "delivery_commit", "frontier_queue_selection", "frontier_queue_plan", "request_queue_claim_read", "sink_prepare", "sink_append", "protected_body", "object_commit":
+		return true
+	case "attempt", "connect", "tls", "headers", "body", "transport_headers", "transport_read", "execution_wait", "origin_wait", "inspection_wait", "storage", "queue_wait", "frontier_storage", "publication_reservation", "publication_enqueue", "publication_acknowledgment", "publisher_maintenance", "publisher_maintenance_cycle", "publisher_maintenance_cycle_work", "publisher_index_span_rebuild", "publisher_scan_after_ready", "publisher_origin_heads", "publisher_selection_view_wait", "publisher_maintenance_view_wait", "publisher_scan_reserved", "publisher_scan_retries", "publisher_scan_normal", "publisher_scan_repeated", "publisher_discovery_read", "publisher_discovery_admit", "publisher_discovery_ack", "publisher_selection", "publisher_capacity",
+		"file_queue_put_wait", "file_queue_put_sync", "file_queue_receipt_wait", "file_queue_receipt_sync", "report_redirect", "report_response", "frontier_accumulate", "frontier_analysis", "analysis_prepare_outcome", "analysis_prepare_gateway", "analysis_prepare_trap", "analysis_commit_wait", "analysis_commit", "analysis_queue_wait", "analysis_serial_wait", "analysis_snapshot_wait", "analysis_refresh_wait", "frontier_outcome", "frontier_gateway", "frontier_trap", "frontier_report", "frontier_stage",
+		"publisher_maintenance_routing", "publisher_maintenance_projection", "publisher_maintenance_parked",
+		"publisher_maintenance_retries", "publisher_maintenance_recrawls", "publisher_maintenance_discovery":
+		return true
+	case "native_outcome_apply", "native_outcome_projection", "native_admission_prepare", "native_admission_owner_wait", "native_admission_build", "native_admission_flush", "native_stage_source", "native_stage_identity", "native_stage_commit", "native_discovery_load", "request_queue_batch_wait", "request_queue_write_wait", "request_queue_operation", "request_queue_transaction_overhead", "request_queue_accounting", "frontier_native_commit", "evidence_serial_wait", "evidence_prepare_repeated", "evidence_prepare_gateway", "evidence_prepare_trap", "evidence_commit_wait", "evidence_commit":
+		return true
+	case "native_select_turn", "native_select_capacity", "native_select_heads", "native_select_record", "native_select_trap", "native_select_ready":
+		return true
+	}
+	return false
+}
+
+func (c *Controller) Measure(name string, d time.Duration) {
+	if !measuredTimingName(name) {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.counts[name]++
+	c.counters["timing_"+name+"_count"]++
+	// Bounded diagnostic totals permit window deltas even when the sample ring
+	// has wrapped. Microseconds keep long-running aggregate timings in range.
+	c.counters["timing_"+name+"_total_us"] += d.Microseconds()
+	if nanos := int64(d); nanos > c.counters["timing_"+name+"_max_ns"] {
+		c.counters["timing_"+name+"_max_ns"] = nanos
+	}
+	if _, present := c.counters["timing_"+name+"_over_250ms"]; !present {
+		c.counters["timing_"+name+"_over_250ms"] = 0
+	}
+	if d > 250*time.Millisecond {
+		c.counters["timing_"+name+"_over_250ms"]++
+	}
+	if d > 200*time.Millisecond {
+		c.counters["timing_"+name+"_over_200ms"]++
+	}
+	if d >= 100*time.Millisecond {
+		c.counters["timing_"+name+"_over_100ms"]++
+	}
+	if d >= 10*time.Millisecond {
+		c.counters["timing_"+name+"_over_10ms"]++
+	}
 	values := c.samples[name]
 	ms := float64(d) / float64(time.Millisecond)
+	if ms > c.sessionMaxima[name] {
+		c.sessionMaxima[name] = ms
+	}
 	if len(values) < c.policy.MetricsSamples {
 		c.samples[name] = append(values, ms)
 	} else {
@@ -563,7 +623,7 @@ func (c *Controller) Snapshot() Snapshot {
 		for _, v := range copy {
 			sum += v
 		}
-		s.Latencies[k] = Histogram{Count: c.counts[k], Mean: sum / float64(len(copy)), P50: copy[(len(copy)-1)/2], P95: copy[int(math.Ceil(float64(len(copy))*.95))-1], Maximum: copy[len(copy)-1]}
+		s.Latencies[k] = Histogram{Count: c.counts[k], Mean: sum / float64(len(copy)), P50: copy[(len(copy)-1)/2], P95: copy[int(math.Ceil(float64(len(copy))*.95))-1], P99: copy[int(math.Ceil(float64(len(copy))*.99))-1], Maximum: copy[len(copy)-1], SessionMaximum: c.sessionMaxima[k]}
 	}
 	width := c.policy.MetricsWindow.Value() / time.Duration(c.policy.MetricsSamples)
 	if width < time.Millisecond {
@@ -630,8 +690,21 @@ func (c *Controller) Counter(key string, n int64) {
 
 // Counters accepted from workers use the same bounded names during restore.
 func incrementedCounter(key string) bool {
+	if name, ok := strings.CutPrefix(key, "timing_"); ok {
+		for _, suffix := range []string{"_count", "_over_10ms", "_over_100ms", "_over_200ms", "_over_250ms", "_max_ns", "_total_us"} {
+			if base, found := strings.CutSuffix(name, suffix); found {
+				return measuredTimingName(base)
+			}
+		}
+	}
 	switch key {
-	case "storage_conflicts", "storage_failures", "storage_operations", "feed_policy_skips", "body_mapped", "body_buffered", "object_splice_bytes", "object_buffered_bytes", "publication_reservation_commits", "publication_acknowledgment_commits":
+	case "frontier_history_hint_queued", "frontier_history_hint_skipped", "frontier_history_hint_finished", "frontier_history_hint_rejected", "frontier_legacy_handoff_records":
+		return true
+	case "frontier_page_scanned_slots", "frontier_page_prepared_slots", "delivery_atomic_hops", "frontier_queue_deliveries", "request_queue_resident_claims":
+		return true
+	case "publication_discovery_admission_accepted", "publication_discovery_deferred_capacity", "publication_discovery_deferred_trap", "publication_discovery_deferred_evidence", "publication_discovery_policy_rejected", "publication_read_view_redirects", "publication_evidence_prepare_stale", "transport_read_nanoseconds", "transport_delivered_bytes", "selection_stale":
+		return true
+	case "storage_conflicts", "storage_failures", "storage_operations", "feed_policy_skips", "body_mapped", "body_buffered", "object_splice_bytes", "object_buffered_bytes", "publication_reservation_commits", "publication_acknowledgment_commits", "publication_empty_sites_skipped", "publication_candidate_tombstones", "publication_admission_fallback_capacity", "publication_admission_fallback_budget", "publication_admission_fallback_trap", "publication_admission_fallback_size", "publication_admission_fallback_records", "publication_discovery_atomic_windows", "publication_discovery_atomic_records", "publication_discovery_coalesced", "publication_discovery_noop_receipt_batches", "publication_discovery_noop_receipt_chunks", "publication_analysis_conflicts", "publication_analysis_conflict_fallbacks", "publication_analysis_size_fallbacks", "publication_analysis_group_batches", "publication_analysis_group_records", "publication_analysis_group_fallbacks", "publication_analysis_pending_overflow":
 		return true
 	default:
 		return false

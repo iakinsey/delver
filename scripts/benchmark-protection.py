@@ -41,8 +41,12 @@ def checksum(path):
     return digest.hexdigest()
 
 
-def sample(binary, pages, delay, directory, definition_transform=None, source_mode="discoveries", body_bytes=0, repeated=False, hosts=0, app_cpu=None, procs=None):
+def sample(binary, pages, delay, directory, definition_transform=None, source_mode="discoveries", body_bytes=0, repeated=False, hosts=0, app_cpu=None, procs=None, fixture_options=None, workspace_execution=None):
     hosts = hosts or pages
+    fixture_options = dict(fixture_options or {})
+    timeout_seconds = fixture_options.get("timeout_seconds", 300)
+    if timeout_seconds <= 0:
+        raise ValueError("fixture timeout_seconds must be positive")
     expected = pages + (source_mode == "discoveries")
     directory.mkdir()
     requests = []
@@ -55,9 +59,17 @@ def sample(binary, pages, delay, directory, definition_transform=None, source_mo
 
         def do_GET(self):
             started = time.monotonic()
-            time.sleep(delay)
+            hostname = urllib.parse.urlsplit(self.path).hostname or ""
+            host_match = re.fullmatch(r"benchmark-(\d+)\.invalid", hostname)
+            response_delay = delay
+            if host_match and int(host_match.group(1)) < fixture_options.get("slow_hosts", 0):
+                response_delay = fixture_options.get("slow_delay_seconds", delay)
+            time.sleep(response_delay)
             if source_mode == "discoveries" and urllib.parse.urlsplit(self.path).hostname == "benchmark-root.invalid":
-                links = "".join(f'<a href="http://benchmark-{n % hosts}.invalid/page/{n}">Page {n}</a>' for n in range(pages))
+                order = range(pages)
+                if fixture_options.get("host_major"):
+                    order = (n for host in range(hosts) for n in range(host, pages, hosts))
+                links = "".join(f'<a href="http://benchmark-{n % hosts}.invalid/page/{n}">Page {n}</a>' for n in order)
                 body = ("<title>Controlled root</title><main>" + links + "</main>").encode()
             else:
                 body = f"<title>Page {self.path}</title><p>Unique content {self.path}</p>".encode()
@@ -106,6 +118,9 @@ def sample(binary, pages, delay, directory, definition_transform=None, source_mo
                     if time.monotonic() > deadline:
                         raise
                     time.sleep(0.05)
+            if workspace_execution is not None:
+                settings = rpc(base, "/workspace/settings")
+                rpc(base, "/workspace/settings", {"revision": settings["revision"], "execution": workspace_execution})
             definition.update({"name": "Controlled fixed capacity", "scope": "open_web", "request_delay": "0s", "termination": {"when_drained": True, "max_requests": 0, "duration": ""}, "seeds": [f"http://benchmark-{n % hosts}.invalid/page/{n}" for n in range(pages)], "proxy": {"mode": "http", "url": f"http://127.0.0.1:{server.server_port}"}})
             if source_mode == "discoveries":
                 definition["seeds"] = ["http://benchmark-root.invalid/"]
@@ -119,7 +134,9 @@ def sample(binary, pages, delay, directory, definition_transform=None, source_mo
             cpu_start = pathlib.Path(f"/proc/{process.pid}/stat").read_text().rsplit(')', 1)[1].split()
             started = time.monotonic()
             rpc(base, "/crawls/start_run", {"crawl_id": record["id"], "revision": record["revision"], "id": "benchmark-start"})
-            while time.monotonic() - started < 300:
+            samples = []
+            next_sample = 0.0
+            while time.monotonic() - started < timeout_seconds:
                 detail = rpc(base, "/crawls/detail", {"crawl_id": record["id"]})
                 if not detail.get("runs"):
                     if detail.get("runtime", {}).get("state") == "failed":
@@ -127,6 +144,11 @@ def sample(binary, pages, delay, directory, definition_transform=None, source_mo
                     time.sleep(0.25)
                     continue
                 run = detail["runs"][-1]
+                now = time.monotonic() - started
+                if now >= next_sample:
+                    live = detail.get("runtime", {}).get("runtime", {})
+                    samples.append({"seconds": now, "fetch": live.get("fetch", {}), "frontier": live.get("frontier", {}), "queue_states": live.get("queue_states", {})})
+                    next_sample = now + 1
                 if run["state"] == "completed":
                     break
                 if run["state"] == "failed":
@@ -152,7 +174,7 @@ def sample(binary, pages, delay, directory, definition_transform=None, source_mo
                 if path.is_file():
                     stat=path.stat();disk["file_bytes"]+=stat.st_size;disk["allocated_bytes"]+=stat.st_blocks*512
             process_io=pathlib.Path(f"/proc/{process.pid}/io").read_text()
-            return {"cpu_seconds":cpu_seconds,"cpu_seconds_per_page":cpu_seconds/expected,"disk":disk,"process_io":process_io,"elapsed_seconds": elapsed, "successes_per_second": expected / elapsed, "definition": definition, "frame": frame, "process": memory, "network": requests}
+            return {"fixture_options": fixture_options, "workspace_execution": workspace_execution, "samples": samples, "cpu_seconds":cpu_seconds,"cpu_seconds_per_page":cpu_seconds/expected,"disk":disk,"process_io":process_io,"elapsed_seconds": elapsed, "successes_per_second": expected / elapsed, "definition": definition, "frame": frame, "process": memory, "network": requests}
         finally:
             process.send_signal(signal.SIGTERM)
             try:

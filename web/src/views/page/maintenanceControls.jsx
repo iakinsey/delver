@@ -3,6 +3,12 @@ import React, { useEffect, useState } from "react";
 import { crawlAPI } from "./crawlApi";
 import { Field } from "./crawlEditor";
 
+const frontierFormatActions = [
+  "frontier_migrate",
+  "origin_migrate",
+  "origin_restore",
+];
+
 // Configuration-only controls; downloads stream through the browser rather
 // than collecting the frontier audit in a JavaScript Blob.
 export function MaintenanceControls({
@@ -51,11 +57,17 @@ export function MaintenanceControls({
     async function poll() {
       try {
         if (!protection && rid) {
-          const status = await crawlAPI("storage_status", {
-            crawl_id: cid,
-            run_id: rid,
-          });
-          if (live) setStorage(status);
+          try {
+            const status = await crawlAPI("storage_status", {
+              crawl_id: cid,
+              run_id: rid,
+            });
+            if (live) setStorage(status);
+          } catch (e) {
+            // A storage inspection failure must not hide its operation or
+            // prevent cancellation/resume controls from being polled.
+            if (live) onError(e.message);
+          }
         }
         const ops = await crawlAPI("operations", {
           crawl_id: cid,
@@ -73,6 +85,9 @@ export function MaintenanceControls({
                   "history_convert",
                   "storage_reclaim",
                   "storage_audit",
+                  "frontier_migrate",
+                  "origin_migrate",
+                  "origin_restore",
                 ].includes(o.action),
             ),
           );
@@ -95,7 +110,8 @@ export function MaintenanceControls({
       const fresh = await crawlAPI("detail", { crawl_id: cid });
       if (!record)
         setRecords((rows) => rows.map((r) => (r.id === cid ? fresh : r)));
-      const op = await crawlAPI(action, {
+      const formatOperation = frontierFormatActions.includes(action);
+      const op = await crawlAPI(formatOperation ? "command" : action, {
         crawl_id: cid,
         run_id: rid,
         id: uuid4(),
@@ -104,6 +120,7 @@ export function MaintenanceControls({
         candidate_limit: limit,
         history: historyOptions || current?.definition?.history || {},
         ...extra,
+        ...(formatOperation ? { action } : {}),
         revision: fresh.revision,
       });
       if (action !== "maintenance_cancel") setJobs((rows) => [...rows, op]);
@@ -194,6 +211,10 @@ export function MaintenanceControls({
               {storage && (
                 <dl aria-label="Frontier storage">
                   {Object.entries({
+                    Compaction:
+                      storage.backend === "origin-first-v1"
+                        ? "Automatic"
+                        : undefined,
                     "Allocated bytes": storage.disk?.allocated_bytes,
                     "File bytes": storage.disk?.bytes,
                     "Estimated obsolete bytes":
@@ -205,6 +226,10 @@ export function MaintenanceControls({
                     "Reclamation files (session)": storage.reclamation?.files,
                     "Reclamation duration ns (session)":
                       storage.reclamation?.duration_ns,
+                    "Legacy allocated bytes":
+                      storage.legacy_storage?.disk?.allocated_bytes,
+                    "Legacy estimated obsolete bytes":
+                      storage.legacy_storage?.disk?.estimated_obsolete_bytes,
                   })
                     .filter(([, v]) => v !== undefined)
                     .map(([k, v]) => (
@@ -221,13 +246,18 @@ export function MaintenanceControls({
                   )}
                 </dl>
               )}
-              <button
-                type="button"
-                disabled={!rid || busy || active}
-                onClick={() => submit("storage_reclaim")}
-              >
-                Reclaim obsolete storage
-              </button>
+              {(storage?.backend !== "origin-first-v1" ||
+                storage?.legacy_storage?.present) && (
+                <button
+                  type="button"
+                  disabled={!rid || busy || active}
+                  onClick={() => submit("storage_reclaim")}
+                >
+                  {storage?.backend === "origin-first-v1"
+                    ? "Reclaim legacy storage"
+                    : "Reclaim obsolete storage"}
+                </button>
+              )}
               <button
                 type="button"
                 disabled={!rid || busy || active}
@@ -324,7 +354,12 @@ export function MaintenanceControls({
             {jobs.map((job) => (
               <section key={`${job.id}:${job.run_id}`}>
                 <strong>
-                  {job.action} · {job.state}
+                  {["frontier_migrate", "origin_migrate"].includes(job.action)
+                    ? "Frontier migration"
+                    : job.action === "origin_restore"
+                      ? "Frontier restoration"
+                      : job.action}{" "}
+                  · {job.state}
                 </strong>
                 {job.maintenance && (
                   <p>
@@ -363,6 +398,19 @@ export function MaintenanceControls({
                         {" "}
                         · Files {job.maintenance.records} · Reclaimed bytes{" "}
                         {job.maintenance.offset}
+                      </>
+                    ) : frontierFormatActions.includes(job.action) ? (
+                      <>
+                        {" · Records "}
+                        {job.maintenance.records}
+                        {job.maintenance.phase ===
+                          "preparing receipt cache" && (
+                          <>
+                            {" "}
+                            · Shard {job.maintenance.source_index + 1} ·
+                            Receipts {job.maintenance.offset}
+                          </>
+                        )}
                       </>
                     ) : job.action === "history_convert" ? (
                       <> · Logical bytes {job.maintenance.offset}</>
@@ -406,6 +454,9 @@ export function MaintenanceControls({
                     "text_prepare",
                     "text_remove",
                     "protection_reassess",
+                    "frontier_migrate",
+                    "origin_migrate",
+                    "origin_restore",
                   ].includes(job.action) && (
                     <button
                       type="button"
@@ -419,11 +470,13 @@ export function MaintenanceControls({
                         })
                       }
                     >
-                      {job.action === "protection_reassess"
-                        ? "Resume reassessment"
-                        : job.action === "text_prepare"
-                          ? "Resume preparation"
-                          : "Resume removal"}
+                      {frontierFormatActions.includes(job.action)
+                        ? "Resume"
+                        : job.action === "protection_reassess"
+                          ? "Resume reassessment"
+                          : job.action === "text_prepare"
+                            ? "Resume preparation"
+                            : "Resume removal"}
                     </button>
                   )}
               </section>

@@ -67,7 +67,7 @@ func validateExistingStorage(previous, next config.Application) error {
 			}
 		}
 		if found == nil {
-			if old.Type == "frontier_store" || old.Type == "crawl_queue" {
+			if old.Type == "frontier_store" || old.Type == "crawl_queue" || old.Type == "origin_frontier" || old.Type == "origin_backlog" || old.Type == "origin_frontier_archive" {
 				return fmt.Errorf("cannot remove stateful resource %s from an existing crawl", old.Name)
 			}
 			continue
@@ -106,7 +106,8 @@ func resetChangedSources(previous, next config.Application) (err error) {
 		}
 		unchanged := false
 		for _, old := range previous.Workers {
-			if old.Once && old.Name == source.Name && old.Type == source.Type && bytes.Equal(old.Parameters, source.Parameters) {
+			if old.Once && old.Name == source.Name && old.Type == source.Type && old.Outbox == source.Outbox &&
+				(bytes.Equal(old.Parameters, source.Parameters) || seedSourceSubset(old, source)) {
 				unchanged = true
 				break
 			}
@@ -142,4 +143,38 @@ func resetChangedSources(previous, next config.Application) (err error) {
 		return nil
 	}
 	return fmt.Errorf("changed one-shot source requires source_progress storage")
+}
+
+// Removing or reordering fixed seeds adds no publication obligation. Preserve
+// the existing checkpoint (including an absent checkpoint for unfinished work).
+// Other source types and unknown parameter changes keep their reset semantics.
+func seedSourceSubset(previous, next config.Worker) bool {
+	if previous.Type != "fixed_seed_publisher" || next.Type != previous.Type || previous.Outbox != next.Outbox {
+		return false
+	}
+	var before, after map[string]json.RawMessage
+	if json.Unmarshal(previous.Parameters, &before) != nil || json.Unmarshal(next.Parameters, &after) != nil {
+		return false
+	}
+	var oldURLs, newURLs []string
+	if json.Unmarshal(before["uris"], &oldURLs) != nil || json.Unmarshal(after["uris"], &newURLs) != nil {
+		return false
+	}
+	delete(before, "uris")
+	delete(after, "uris")
+	a, errA := json.Marshal(before)
+	b, errB := json.Marshal(after)
+	if errA != nil || errB != nil || !bytes.Equal(a, b) {
+		return false
+	}
+	known := make(map[string]bool, len(oldURLs))
+	for _, uri := range oldURLs {
+		known[uri] = true
+	}
+	for _, uri := range newURLs {
+		if !known[uri] {
+			return false
+		}
+	}
+	return true
 }

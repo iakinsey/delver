@@ -13,11 +13,68 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // SanitizeJSON removes matching records and references without converting large
 // JSON integers to floating point. A nil result means the entire record matched.
 func SanitizeJSON(raw []byte, match func(string) bool) ([]byte, bool, error) {
+	// Most records in a cleanup pass do not match. Validate the JSON and inspect
+	// its decoded strings before allocating a tree of fingerprint integers.
+	// Possible matches and nonstandard legacy input use the original rewriter.
+	if !jsonContainsPossibleMatch(raw, match) {
+		return raw, false, nil
+	}
+	return sanitizeJSONDecoded(raw, match)
+}
+
+func jsonContainsPossibleMatch(raw []byte, match func(string) bool) bool {
+	if !json.Valid(raw) {
+		return true
+	}
+	for offset := 0; offset < len(raw); {
+		start := bytes.IndexByte(raw[offset:], '"')
+		if start < 0 {
+			return false
+		}
+		start += offset
+		end := start + 1
+		escaped := false
+		for end < len(raw) {
+			n := bytes.IndexAny(raw[end:], "\\\"")
+			if n < 0 {
+				return true
+			}
+			end += n
+			if raw[end] == '"' {
+				break
+			}
+			escaped = true
+			end += 2
+		}
+		if end >= len(raw) {
+			return true
+		}
+		var text string
+		if escaped || !utf8.Valid(raw[start+1:end]) {
+			if err := json.Unmarshal(raw[start:end+1], &text); err != nil {
+				return true
+			}
+		} else {
+			text = string(raw[start+1 : end])
+		}
+		// Keys and values share this conservative check. A key containing an
+		// embedded diagnostic URL may cause an unnecessary slow-path pass, but
+		// cannot change the rewriter's existing matching/removal semantics.
+		if References(text, match) || !strings.ContainsAny(text, " /\t\r\n") && (strings.Contains(text, ".") || net.ParseIP(text) != nil) && match(site.HTTPURL(text)) {
+			return true
+		}
+		offset = end + 1
+	}
+	return false
+}
+
+func sanitizeJSONDecoded(raw []byte, match func(string) bool) ([]byte, bool, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var value interface{}

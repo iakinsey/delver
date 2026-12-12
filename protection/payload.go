@@ -3,6 +3,7 @@ package protection
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 )
 
 func PayloadURLs(raw json.RawMessage) []string {
@@ -51,12 +52,47 @@ func (p *Policy) SanitizePayload(raw json.RawMessage) (json.RawMessage, error) {
 	if index == nil || len(index.domains)+len(index.urls)+len(index.quarantines) == 0 {
 		return raw, nil
 	}
-	match := func(uri string) bool {
-		if _, e := NormalizeDestination(uri); e != nil {
-			return false
-		}
-		return len(matchIndex(uri, index)) > 0
-	}
+	match := payloadDestinationMatcher(index)
 	clean, _, e := SanitizeJSON(raw, match)
 	return clean, e
+}
+
+// Memoization belongs to one immutable-policy traversal. It cannot authorize a
+// later write or survive a policy change. Bound both keys and retained bytes;
+// arbitrary large diagnostic strings never enlarge this working cache.
+func payloadDestinationMatcher(index *policyIndex) func(string) bool {
+	cache := make(map[string]bool)
+	bytes := 0
+	return func(raw string) bool {
+		raw = strings.TrimSpace(raw)
+		if len(raw) < 7 || !(strings.EqualFold(raw[:7], "http://") || len(raw) >= 8 && strings.EqualFold(raw[:8], "https://")) {
+			return false
+		}
+		if found, ok := cache[raw]; ok {
+			return found
+		}
+		u, err := normalizedLocation(raw, true)
+		found := err == nil && len(matchLocation(u, index)) > 0
+		if len(cache) < 256 && len(raw) <= (64<<10)-bytes {
+			cache[raw] = found
+			bytes += len(raw)
+		}
+		return found
+	}
+}
+
+// DestinationPayloadFilter pins the destination policy for a bounded read.
+// Callers must fence publication with GuardDestinationDigest. The matcher is
+// private to the read and must not be shared between goroutines.
+func (p *Policy) DestinationPayloadFilter() (string, func(string) bool, error) {
+	if p == nil {
+		return "", func(string) bool { return false }, nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	index := p.current.Load()
+	if p.storeError != nil || index == nil || index.unavailable {
+		return "", nil, ErrUnavailable
+	}
+	return p.destinationDigestLocked(), payloadDestinationMatcher(index), nil
 }

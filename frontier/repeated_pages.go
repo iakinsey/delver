@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
@@ -21,42 +20,11 @@ type repeatedBucket struct {
 	Signature trap.HashVector `json:"signature"`
 	Families  []string        `json:"families"`
 }
-type repeatedFamily struct {
-	Bucket string `json:"bucket"`
-	repetition.Family
-	Prototype repetition.Profile `json:"prototype"`
-	Evidence  []repeatedEvidence `json:"evidence"`
-}
-type repeatedEvidence struct {
-	Site string `json:"site"`
-	repeatedObservation
-}
-type repeatedObservation struct {
-	URI       string `json:"uri"`
-	Reason    string `json:"reason,omitempty"`
-	Eligible  bool   `json:"eligible"`
-	Event     string `json:"event"`
-	Family    string `json:"family"`
-	Timestamp int64  `json:"timestamp"`
-	QueuedAt  int64  `json:"queued_at"`
-}
-type repeatedSite struct {
-	repetition.Host
-	Window   []repeatedObservation `json:"window"`
-	LastLive int64                 `json:"last_live"`
-}
-type repeatedPage struct {
-	Reason    string `json:"reason,omitempty"`
-	LastLive  int64  `json:"last_live,omitempty"`
-	ID        int64  `json:"id"`
-	URI       string `json:"uri"`
-	Site      string `json:"site"`
-	Family    string `json:"family"`
-	Event     string `json:"event"`
-	Timestamp int64  `json:"timestamp"`
-	QueuedAt  int64  `json:"queued_at"`
-	Epoch     string `json:"epoch"`
-}
+type repeatedFamily = repetition.FamilyState
+type repeatedEvidence = repetition.Evidence
+type repeatedObservation = repetition.Observation
+type repeatedSite = repetition.SiteState
+type repeatedPage = repetition.PageState
 
 func repeatedDigest(v interface{}) string {
 	b, _ := json.Marshal(v)
@@ -193,345 +161,24 @@ func (s *Store) AnalyzeRepeatedBatch(ctx context.Context, batch []RepeatedAnalys
 	return err
 }
 
-func (s *Store) matchRepeated(tx *badger.Txn, p repetition.Profile) (string, error) {
-	settings := s.repeatedSettings()
-	ids, err := structureCandidates(tx, "repeated/band/", p.Structure)
-	if err != nil {
-		return "", err
-	}
-	bucketID := ""
-	best := float64(-1)
-	var bucket repeatedBucket
-	for id := range ids {
-		var b repeatedBucket
-		if err := read(tx, "repeated/bucket/"+id, &b); err != nil {
-			return "", err
-		}
-		score := trap.Similarity(b.Signature, p.Structure)
-		if score >= settings.StructureSimilarity && (score > best || score == best && id < bucketID) {
-			best = score
-			bucketID = id
-			bucket = b
-		}
-	}
-	if bucketID == "" {
-		bucketID = repeatedDigest(p.Structure)
-		bucket.Signature = p.Structure
-		if err := indexStructure(tx, "repeated/band/", bucketID, p.Structure); err != nil {
-			return "", err
-		}
-	}
-	familyID := ""
-	best = -1.
-	var family repeatedFamily
-	for at := len(bucket.Families) - 1; at >= 0 && at >= len(bucket.Families)-settings.FamilyWindow; at-- {
-		var f repeatedFamily
-		if err := read(tx, "repeated/family/"+bucket.Families[at], &f); err == badger.ErrKeyNotFound {
-			continue
-		} else if err != nil {
-			return "", err
-		}
-		m := repetition.Compare(p, f.Prototype)
-		score := m.Structure + m.Text + m.Destinations
-		if m.Qualifies(settings) && (score > best || score == best && f.ID < familyID) {
-			familyID = f.ID
-			family = f
-			family.Measurements = m
-			best = score
-		}
-	}
-	if familyID == "" {
-		familyID = repeatedDigest(struct {
-			Structure, Text trap.HashVector
-			Destinations    repetition.DestinationVector
-		}{p.Structure, p.Text, p.Destinations})
-		if err := repeatedRead(tx, "repeated/family/"+familyID, &family); err != nil {
-			return "", err
-		}
-		family.ID = familyID
-		family.Representative = p.URI
-		family.Prototype = p
-		family.Measurements = repetition.Measurement{Structure: 1, Text: 1, Destinations: 1}
-	}
-	family.Bucket = bucketID
-	was := family.Epoch == s.repeatedEpoch && family.Confirmed && !family.Exempt
-	if family.Epoch != s.repeatedEpoch {
-		family.Evidence = nil
-		family.Sites = 0
-		family.Epoch = s.repeatedEpoch
-	}
-	family.Evidence = append(family.Evidence, repeatedEvidence{p.Site, repeatedObservation{URI: p.URI, Event: p.Event, Family: familyID, Timestamp: p.Timestamp, QueuedAt: p.QueuedAt, Eligible: true}})
-	retainRepeatedEvidence(&family, settings)
-	if was != (family.Confirmed && !family.Exempt) {
-		if err := s.markRepeatedRouting(tx); err != nil {
-			return "", err
-		}
-	}
-	if err := write(tx, "repeated/family/"+familyID, family); err != nil {
-		return "", err
-	}
-	kept := bucket.Families[:0]
-	for _, id := range bucket.Families {
-		if id != familyID {
-			kept = append(kept, id)
-		}
-	}
-	bucket.Families = append(kept, familyID)
-	if len(bucket.Families) > settings.FamilyWindow {
-		bucket.Families = bucket.Families[len(bucket.Families)-settings.FamilyWindow:]
-	}
-	return familyID, write(tx, "repeated/bucket/"+bucketID, bucket)
+func (s *Store) matchRepeated(tx *badger.Txn, p repetition.Profile, caches ...*structureLookupCache) (string, error) {
+	return s.evidenceAnalyzer().MatchRepeated(s.detectorTransaction(tx, caches...), p)
 }
 
-func (s *Store) observeRepeated(tx *badger.Txn, p repetition.Profile, reason string, live bool, epoch int64) error {
-	settings := s.repeatedSettings()
-	key := "repeated/page/" + repeatedPageKey(p.URI)
-	var page repeatedPage
-	if err := repeatedRead(tx, key, &page); err != nil {
-		return err
-	}
-	if page.Epoch == s.repeatedEpoch && page.Event != "" && page.Event == p.Event {
-		return nil
-	}
-	// An older successful origin response may fill missing evidence after a
-	// newer failure/forward. It must not replace the newer delivery's routing.
-	evidenceOnly := !live && reason == "" && page.Epoch == s.repeatedEpoch && page.Reason != "" &&
-		(page.Timestamp > p.Timestamp || page.Timestamp == p.Timestamp && page.QueuedAt > p.QueuedAt)
-	if page.Epoch == s.repeatedEpoch && (page.Timestamp > p.Timestamp || page.Timestamp == p.Timestamp && page.QueuedAt > p.QueuedAt) && !evidenceOnly {
-		return nil
-	}
-	if page.Epoch == s.repeatedEpoch && !live && epoch > 0 && page.LastLive >= epoch && !evidenceOnly {
-		return nil
-	}
-	var host repeatedSite
-	if err := repeatedRead(tx, "repeated/site/"+p.Site, &host); err != nil {
-		return err
-	}
-	for _, o := range host.Window {
-		if host.Epoch == s.repeatedEpoch && o.Event == p.Event {
-			return nil
-		}
-	}
-	// Old replay outside the retained window cannot displace newer evidence.
-	if host.Epoch == s.repeatedEpoch && len(host.Window) >= settings.SiteWindow {
-		old := host.Window[0]
-		if p.Timestamp < old.Timestamp || p.Timestamp == old.Timestamp && p.QueuedAt < old.QueuedAt {
-			return nil
-		}
-	}
-	field := "eligible"
-	if reason != "" {
-		field = reason
-	}
-	if err := increment(tx, "repeated/coverage/"+field, 1); err != nil {
-		return err
-	}
-	familyID := ""
-	var err error
-	if reason == "" {
-		familyID, err = s.matchRepeated(tx, p)
-		if err != nil {
-			return err
-		}
-	}
-	counts := func(window []repeatedObservation) map[string]int {
-		v := map[string]int{}
-		for _, o := range window {
-			if o.Family != "" {
-				v[o.Family]++
-			}
-		}
-		return v
-	}
-	if host.Epoch != s.repeatedEpoch {
-		host.Window = nil
-	}
-	oldCounts := counts(host.Window)
-	oldWindow := append([]repeatedObservation{}, host.Window...)
-	oldActive, err := s.repeatedFamilyActive(tx, page.Family)
-	if err != nil {
-		return err
-	}
-	// Failed deliveries contain no new content. Unknown successful content
-	// still occupies the bounded observation window, as before; it must not
-	// preserve an old family indefinitely when a site's material changes.
-	if reason != "unsuccessful" && reason != "invalid_uri" && reason != "invalid_effective_uri" {
-		host.Window = append(host.Window, repeatedObservation{URI: p.URI, Reason: reason, Event: p.Event, Family: familyID, Timestamp: p.Timestamp, QueuedAt: p.QueuedAt, Eligible: reason == ""})
-	}
-	sort.SliceStable(host.Window, func(i, j int) bool {
-		a, b := host.Window[i], host.Window[j]
-		if a.Timestamp != b.Timestamp {
-			return a.Timestamp < b.Timestamp
-		}
-		if a.QueuedAt != b.QueuedAt {
-			return a.QueuedAt < b.QueuedAt
-		}
-		return a.Event < b.Event
-	})
-	if len(host.Window) > settings.SiteWindow {
-		host.Window = host.Window[len(host.Window)-settings.SiteWindow:]
-	}
-	newCounts := counts(host.Window)
-	changed := map[string]bool{}
-	for id := range oldCounts {
-		changed[id] = true
-	}
-	for id := range newCounts {
-		changed[id] = true
-	}
-	delta := repetition.Update{}
-	priorityChanged := false
-	for id := range changed {
-		var f repeatedFamily
-		if err := read(tx, "repeated/family/"+id, &f); err == badger.ErrKeyNotFound {
-			continue
-		} else if err != nil {
-			return err
-		}
-		was := f.Epoch == s.repeatedEpoch && f.Confirmed && !f.Exempt
-		if oldCounts[id] == 0 && newCounts[id] > 0 {
-			f.Sites++
-		}
-		if oldCounts[id] > 0 && newCounts[id] == 0 {
-			f.Sites--
-		}
-		allowed := map[string]bool{}
-		for _, o := range host.Window {
-			if o.Family == id {
-				allowed[o.Event] = true
-			}
-		}
-		kept := f.Evidence[:0]
-		for _, e := range f.Evidence {
-			if e.Site != p.Site || allowed[e.Event] {
-				kept = append(kept, e)
-			}
-		}
-		f.Evidence = kept
-		retainRepeatedEvidence(&f, settings)
-		priorityChanged = priorityChanged || (was != (f.Confirmed && !f.Exempt))
-		delta.Families = append(delta.Families, f.Family)
-		if newCounts[id] > 0 {
-			if err := write(tx, "repeated/member/"+id+"/"+p.Site, newCounts[id]); err != nil {
-				return err
-			}
-		} else if err := tx.Delete([]byte("repeated/member/" + id + "/" + p.Site)); err != nil {
-			return err
-		}
-		if f.Sites == 0 && !f.Exempt {
-			if err := s.removeRepeatedPrototype(tx, f); err != nil {
-				return err
-			}
-		} else if err := write(tx, "repeated/family/"+id, f); err != nil {
-			return err
-		}
-	}
-	host.Site = p.Site
-	host.URI = p.URI
-	host.Epoch = s.repeatedEpoch
-	host.Samples = len(host.Window)
-	host.Eligible = 0
-	host.Reason = reason
-	for _, o := range host.Window {
-		if o.Eligible {
-			host.Eligible++
-		}
-	}
-	host.Family = ""
-	host.Dominance = 0
-	for id, n := range newCounts {
-		ratio := float64(n) / float64(max(1, host.Eligible))
-		if ratio >= settings.HostDominance && (ratio > host.Dominance || ratio == host.Dominance && id < host.Family) {
-			host.Family = id
-			host.Dominance = ratio
-		}
-	}
-	if live {
-		host.LastLive = time.Now().UnixNano()
-	}
-	if err := write(tx, "repeated/site/"+p.Site, host); err != nil {
-		return err
-	}
-	if page.ID == 0 {
-		if err := increment(tx, "repeated/source_sequence", 1); err != nil {
-			return err
-		}
-		if err := read(tx, "repeated/source_sequence", &page.ID); err != nil {
-			return err
-		}
-	}
-	current := repeatedPage{ID: page.ID, URI: p.URI, Site: p.Site, Family: familyID, Event: p.Event, Timestamp: p.Timestamp, QueuedAt: p.QueuedAt, Epoch: s.repeatedEpoch, Reason: reason}
-	if live {
-		current.LastLive = time.Now().UnixNano()
-	}
-	if evidenceOnly {
-		current = page
-	}
-	if err := write(tx, key, current); err != nil {
-		return err
-	}
-	if err := write(tx, fmt.Sprintf("repeated/source/%020d", page.ID), current); err != nil {
-		return err
-	}
-	active, err := s.repeatedFamilyActive(tx, familyID)
-	if err != nil {
-		return err
-	}
-	affected := map[string]string{repeatedHostname(p.URI): p.URI}
-	retained := map[string]bool{}
-	for _, o := range host.Window {
-		retained[o.Event] = true
-	}
-	for _, o := range oldWindow {
-		if !retained[o.Event] {
-			affected[repeatedHostname(o.URI)] = o.URI
-		}
-	}
-	membershipChanged := false
-	for name, uri := range affected {
-		if name == "" {
-			continue
-		}
-		before := repeatedHostMembership(oldWindow, uri, p.Site, s.repeatedEpoch, settings)
-		after := repeatedHostMembership(host.Window, uri, p.Site, s.repeatedEpoch, settings)
-		was, err := s.repeatedFamilyActive(tx, before.Family)
-		if err != nil {
-			return err
-		}
-		now, err := s.repeatedFamilyActive(tx, after.Family)
-		if err != nil {
-			return err
-		}
-		membershipChanged = membershipChanged || before.Family != after.Family && (was || now)
-		delta.Hosts = append(delta.Hosts, after)
-	}
-	if membershipChanged || priorityChanged || page.Event != "" && (oldActive != active || page.Family != familyID && (oldActive || active)) || !live && active {
-		if err := s.markRepeatedRouting(tx); err != nil {
-			return err
-		}
-	}
-
-	return s.enqueueRepeatedProjection(tx, delta)
+func (s *Store) observeRepeated(tx *badger.Txn, p repetition.Profile, reason string, live bool, epoch int64, caches ...*structureLookupCache) error {
+	return s.evidenceAnalyzer().ObserveRepeated(s.detectorTransaction(tx, caches...), p, reason, live, epoch)
 }
 
 func (s *Store) repeatedFamilyActive(tx *badger.Txn, id string) (bool, error) {
-	if id == "" {
-		return false, nil
-	}
-	var f repeatedFamily
-	if err := read(tx, "repeated/family/"+id, &f); err == badger.ErrKeyNotFound {
-		return false, nil
-	} else if err != nil {
-		return false, err
-	}
-	return f.Epoch == s.repeatedEpoch && f.SupportSites >= s.repeatedSettings().MinimumSites && !f.Exempt, nil
+	return s.evidenceAnalyzer().RepeatedFamilyActive(s.detectorTransaction(tx), id)
 }
 
 // A classifier lives for one bounded database transaction. Repeated provenance
 // checks share decoded evidence; no raw bodies or cross-delivery caches persist.
-type repeatedClassifier struct {
-	store      *Store
-	tx         *badger.Txn
+type EvidenceClassifier struct {
+	analyzer   EvidenceAnalyzer
+	shared     *repeatedReadCache
+	tx         EvidenceTransaction
 	sources    map[int64]bool
 	references map[string]int64
 	hosts      map[string]repeatedSite
@@ -539,19 +186,31 @@ type repeatedClassifier struct {
 	rawHosts   map[string]repetition.Host
 }
 
+type repeatedClassifier = EvidenceClassifier
+
 func newRepeatedClassifier(s *Store, tx *badger.Txn) *repeatedClassifier {
-	return &repeatedClassifier{store: s, tx: tx, sources: map[int64]bool{}, references: map[string]int64{}, hosts: map[string]repeatedSite{}, families: map[string]bool{}, rawHosts: map[string]repetition.Host{}}
+	return s.evidenceAnalyzer().NewClassifier(s.detectorTransaction(tx))
+}
+
+func (s EvidenceAnalyzer) NewClassifier(tx EvidenceTransaction) *EvidenceClassifier {
+	return &EvidenceClassifier{analyzer: s, tx: tx, sources: map[int64]bool{}, references: map[string]int64{}, hosts: map[string]repeatedSite{}, families: map[string]bool{}, rawHosts: map[string]repetition.Host{}}
 }
 
 func (c *repeatedClassifier) reference(uri string) (int64, error) {
 	if id, known := c.references[uri]; known {
 		return id, nil
 	}
+	if c.shared != nil {
+		if id, known := c.shared.references[uri]; known {
+			c.references[uri] = id
+			return id, nil
+		}
+	}
 	var p repeatedPage
-	if err := repeatedRead(c.tx, "repeated/page/"+repeatedPageKey(uri), &p); err != nil {
+	if err := optionalEvidenceRead(c.tx, "repeated/page/"+repeatedPageKey(uri), &p); err != nil {
 		return 0, err
 	}
-	c.references[uri] = p.ID
+	c.rememberReference(uri, p.ID)
 	return p.ID, nil
 }
 func (c *repeatedClassifier) source(id int64) (bool, error) {
@@ -561,66 +220,97 @@ func (c *repeatedClassifier) source(id int64) (bool, error) {
 	if value, ok := c.sources[id]; ok {
 		return value, nil
 	}
+	if c.shared != nil {
+		if value, ok := c.shared.sources[id]; ok {
+			c.sources[id] = value
+			return value, nil
+		}
+	}
 	var p repeatedPage
-	if err := repeatedRead(c.tx, fmt.Sprintf("repeated/source/%020d", id), &p); err != nil {
+	if err := optionalEvidenceRead(c.tx, fmt.Sprintf("repeated/source/%020d", id), &p); err != nil {
 		return false, err
 	}
-	if p.Epoch != c.store.repeatedEpoch {
-		c.sources[id] = false
+	if p.Epoch != c.analyzer.Epoch {
+		c.rememberSource(id, false)
 		return false, nil
 	}
-	h, known := c.hosts[p.Site]
-	if !known {
-		if err := repeatedRead(c.tx, "repeated/site/"+p.Site, &h); err != nil {
-			return false, err
-		}
-		c.hosts[p.Site] = h
-	}
+
 	name := repeatedHostname(p.URI)
 	raw, known := c.rawHosts[name]
 	if !known {
-		raw = repeatedHostMembership(h.Window, p.URI, p.Site, h.Epoch, c.store.repeatedSettings())
+		available := false
+		if reader, ok := c.tx.(HostRoutingReader); ok {
+			family, epoch, ready, err := reader.ReadRepeatedHostRouting(p.Site, name)
+			if err != nil {
+				return false, err
+			}
+			if ready {
+				raw = repetition.Host{Host: name, Site: p.Site, Family: family, Epoch: epoch}
+				available = true
+			}
+		}
+		if !available {
+			h, seen := c.hosts[p.Site]
+			if !seen {
+				if err := optionalEvidenceRead(c.tx, "repeated/site/"+p.Site, &h); err != nil {
+					return false, err
+				}
+				c.hosts[p.Site] = h
+			}
+			raw = repeatedHostMembership(h.Window, p.URI, p.Site, h.Epoch, c.analyzer.Repeated)
+		}
 		c.rawHosts[name] = raw
 	}
-	if raw.Epoch != c.store.repeatedEpoch || raw.Family != p.Family {
-		c.sources[id] = false
+
+	if raw.Epoch != c.analyzer.Epoch || raw.Family != p.Family {
+		c.rememberSource(id, false)
 		return false, nil
 	}
 	active, known := c.families[p.Family]
+	if !known && c.shared != nil {
+		active, known = c.shared.families[p.Family]
+	}
 	if !known {
 		var err error
-		active, err = c.store.repeatedFamilyActive(c.tx, p.Family)
+		active, err = c.analyzer.RepeatedFamilyActive(c.tx, p.Family)
 		if err != nil {
 			return false, err
 		}
-		c.families[p.Family] = active
+		c.rememberFamily(p.Family, active)
 	}
-	c.sources[id] = active
+	c.rememberSource(id, active)
 	return active, nil
 }
 func (s *Store) candidateRepeated(tx *badger.Txn, c Candidate, caches ...*repeatedClassifier) (bool, error) {
-	if s.repeatedSettings().Mode != "deprioritize" || c.NormalPinned {
+	var lookup *repeatedClassifier
+	if len(caches) > 0 {
+		lookup = caches[0]
+	} else {
+		lookup = newRepeatedClassifier(s, tx)
+	}
+	return lookup.IsRepeated(c)
+}
+
+// These operations retain the existing bounded provenance rules; the resource
+// supplies a read transaction and owns commit-time generation checks.
+func (lookup *EvidenceClassifier) IsRepeated(c Candidate) (bool, error) {
+	if lookup.analyzer.Repeated.Mode != "deprioritize" || c.NormalPinned {
 		return false, nil
 	}
-	var cache *repeatedClassifier
-	if len(caches) > 0 {
-		cache = caches[0]
-	} else {
-		cache = newRepeatedClassifier(s, tx)
-	}
+
 	origins := c.Origins
 	if len(origins) == 0 {
 		if c.Request.Origin == "" {
 			return false, nil
 		}
-		id, err := cache.reference(c.Request.Origin)
+		id, err := lookup.reference(c.Request.Origin)
 		if err != nil {
 			return false, err
 		}
 		origins = []int64{id}
 	}
 	for _, id := range origins {
-		ok, err := cache.source(id)
+		ok, err := lookup.source(id)
 		if err != nil || !ok {
 			return false, err
 		}
@@ -628,48 +318,14 @@ func (s *Store) candidateRepeated(tx *badger.Txn, c Candidate, caches ...*repeat
 	return true, nil
 }
 func (s *Store) mergeRepeatedOrigins(c *Candidate, origin string, cache *repeatedClassifier) error {
-	if origin == "" {
-		c.NormalPinned = true
-		return nil
+	return cache.MergeOrigins(c, origin)
+}
+func (lookup *EvidenceClassifier) MergeOrigins(c *Candidate, origin string) error {
+	pinned, sources, err := repetition.MergeSources(c.Request.Origin, c.NormalPinned, c.Origins, origin, lookup.reference)
+	if err == nil {
+		c.NormalPinned, c.Origins = pinned, sources
 	}
-	if origin == c.Request.Origin || c.NormalPinned {
-		return nil
-	}
-	if len(c.Origins) == 0 {
-		if c.Request.Origin == "" {
-			c.NormalPinned = true
-			return nil
-		}
-		id, err := cache.reference(c.Request.Origin)
-		if err != nil {
-			return err
-		}
-		if id == 0 {
-			c.NormalPinned = true
-			return nil
-		}
-		c.Origins = append(c.Origins, id)
-	}
-	id, err := cache.reference(origin)
-	if err != nil {
-		return err
-	}
-	if id == 0 {
-		c.NormalPinned = true
-		return nil
-	}
-	for _, old := range c.Origins {
-		if id == old {
-			return nil
-		}
-	}
-	if len(c.Origins) >= 128 {
-		c.NormalPinned = true
-		c.Origins = nil
-		return nil
-	}
-	c.Origins = append(c.Origins, id)
-	return nil
+	return err
 }
 
 func (s *Store) enqueueRepeatedProjection(tx *badger.Txn, delta repetition.Update) error {
@@ -688,7 +344,49 @@ func (s *Store) enqueueRepeatedProjection(tx *badger.Txn, delta repetition.Updat
 	}
 	return write(tx, fmt.Sprintf("repeated/projection/%020d", revision), delta)
 }
+
+// DrainRepeatedProjection is for quiescent lifecycle boundaries. Live publishers
+// retain one bounded FlushRepeated pass; pause/shutdown finish the captured
+// revision before releasing the report, without acknowledging uncommitted writes.
+func (s *Store) DrainRepeatedProjection(ctx context.Context, w repetition.Writer) error {
+	if w == nil {
+		return nil
+	}
+	var target int64
+	if err := s.view(func(tx *badger.Txn) error { return repeatedRead(tx, "repeated/revision", &target) }); err != nil {
+		return err
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var projected int64
+		if err := s.view(func(tx *badger.Txn) error { return repeatedRead(tx, "repeated/projected", &projected) }); err != nil {
+			return err
+		}
+		if projected >= target {
+			return nil
+		}
+		if err := s.FlushRepeated(ctx, w); err != nil {
+			return err
+		}
+	}
+}
+
 func (s *Store) FlushRepeated(ctx context.Context, w repetition.Writer) error {
+	return s.flushRepeated(ctx, w, nil)
+}
+
+// Optional native diagnostics preserve the existing resource/worker contract.
+func (s *Store) FlushRepeatedMeasured(ctx context.Context, w repetition.Writer, observe func(string, time.Duration)) error {
+	return s.flushRepeated(ctx, w, observe)
+}
+func (s *Store) flushRepeated(ctx context.Context, w repetition.Writer, observe func(string, time.Duration)) error {
+	measure := func(name string, started time.Time) {
+		if observe != nil {
+			observe(name, time.Since(started))
+		}
+	}
 	if w == nil {
 		return nil
 	}
@@ -699,7 +397,11 @@ func (s *Store) FlushRepeated(ctx context.Context, w repetition.Writer) error {
 	if s.repeatedSettings().Mode == "off" {
 		epoch = ""
 	}
-	if err := s.view(func(tx *badger.Txn) error {
+	readStarted := time.Now()
+	var decoded time.Duration
+	readErr := s.boundedReadView(func(tx *badger.Txn) error {
+		decodeStarted := time.Now()
+		defer func() { decoded = time.Since(decodeStarted) }()
 		var revision, projected int64
 		if err := repeatedRead(tx, "repeated/revision", &revision); err != nil {
 			return err
@@ -728,8 +430,14 @@ func (s *Store) FlushRepeated(ctx context.Context, w repetition.Writer) error {
 			keys = append(keys, k)
 		}
 		return nil
-	}); err != nil {
-		return err
+	})
+	readElapsed := time.Since(readStarted)
+	if observe != nil {
+		observe("publisher_projection_decode", decoded)
+		observe("publisher_projection_read", readElapsed)
+	}
+	if readErr != nil {
+		return readErr
 	}
 	if through > 0 && (len(updates) == 0 || updates[len(updates)-1].Revision < through) {
 		// Keep report-side completion barriers in step even when protection
@@ -737,30 +445,44 @@ func (s *Store) FlushRepeated(ctx context.Context, w repetition.Writer) error {
 		updates = append(updates, repetition.Update{Revision: through, Epoch: epoch})
 	}
 	if len(updates) > 0 {
-		if err := w.RepeatedPages(updates); err != nil {
-			return err
+		reportStarted := time.Now()
+		reportErr := w.RepeatedPages(updates)
+		measure("publisher_projection_report", reportStarted)
+		if reportErr != nil {
+			return reportErr
 		}
 	}
 	if through == 0 {
 		return nil
 	}
+	waitStarted := time.Now()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.update(func(tx *badger.Txn) error {
-		for _, k := range keys {
-			if err := tx.Delete([]byte(k)); err != nil {
+	waited := time.Since(waitStarted)
+	commitStarted := time.Now()
+	commitErr := func() error {
+		defer s.mu.Unlock()
+		return s.update(func(tx *badger.Txn) error {
+			for _, k := range keys {
+				if err := tx.Delete([]byte(k)); err != nil {
+					return err
+				}
+			}
+			var projected int64
+			if err := repeatedRead(tx, "repeated/projected", &projected); err != nil {
 				return err
 			}
-		}
-		var projected int64
-		if err := repeatedRead(tx, "repeated/projected", &projected); err != nil {
-			return err
-		}
-		if through > projected {
-			return write(tx, "repeated/projected", through)
-		}
-		return nil
-	})
+			if through > projected {
+				return write(tx, "repeated/projected", through)
+			}
+			return nil
+		})
+	}()
+	committed := time.Since(commitStarted)
+	if observe != nil {
+		observe("publisher_projection_checkpoint_wait", waited)
+		observe("publisher_projection_checkpoint_commit", committed)
+	}
+	return commitErr
 }
 
 type RepeatedView struct {
@@ -907,33 +629,7 @@ func (s *Store) SetFamilyExempt(ctx context.Context, id string, exempt bool) err
 }
 
 func retainRepeatedEvidence(f *repeatedFamily, p repetition.Settings) {
-	sort.SliceStable(f.Evidence, func(i, j int) bool {
-		a, b := f.Evidence[i], f.Evidence[j]
-		if a.Timestamp != b.Timestamp {
-			return a.Timestamp < b.Timestamp
-		}
-		if a.QueuedAt != b.QueuedAt {
-			return a.QueuedAt < b.QueuedAt
-		}
-		return a.Event < b.Event
-	})
-	perSite := map[string]int{}
-	kept := make([]repeatedEvidence, 0, min(len(f.Evidence), p.FamilyWindow))
-	for i := len(f.Evidence) - 1; i >= 0 && len(kept) < p.FamilyWindow; i-- {
-		e := f.Evidence[i]
-		if perSite[e.Site] >= p.SiteWindow {
-			continue
-		}
-		perSite[e.Site]++
-		kept = append(kept, e)
-	}
-	for i, j := 0, len(kept)-1; i < j; i, j = i+1, j-1 {
-		kept[i], kept[j] = kept[j], kept[i]
-	}
-	f.Evidence = kept
-	f.Observations = len(kept)
-	f.SupportSites = len(perSite)
-	f.Confirmed = f.SupportSites >= p.MinimumSites
+	repetition.RetainEvidence(f, p)
 }
 
 type RepeatedMembers struct {
@@ -994,33 +690,7 @@ func (s *Store) RepeatedMembers(ctx context.Context, family, query, after string
 }
 
 func (s *Store) removeRepeatedPrototype(tx *badger.Txn, f repeatedFamily) error {
-	if err := tx.Delete([]byte("repeated/family/" + f.ID)); err != nil {
-		return err
-	}
-	if f.Bucket == "" {
-		return nil
-	}
-	var bucket repeatedBucket
-	if err := repeatedRead(tx, "repeated/bucket/"+f.Bucket, &bucket); err != nil {
-		return err
-	}
-	ids := bucket.Families[:0]
-	for _, id := range bucket.Families {
-		if id != f.ID {
-			ids = append(ids, id)
-		}
-	}
-	bucket.Families = ids
-	if len(ids) > 0 {
-		return write(tx, "repeated/bucket/"+f.Bucket, bucket)
-	}
-	for band := 0; band < 16 && len(bucket.Signature) == 64; band++ {
-		key := fmt.Sprintf("repeated/band/%02d/%016x%016x%016x%016x/%s", band, bucket.Signature[band*4], bucket.Signature[band*4+1], bucket.Signature[band*4+2], bucket.Signature[band*4+3], f.Bucket)
-		if err := tx.Delete([]byte(key)); err != nil {
-			return err
-		}
-	}
-	return tx.Delete([]byte("repeated/bucket/" + f.Bucket))
+	return s.evidenceAnalyzer().RemoveRepeatedPrototype(s.detectorTransaction(tx), f)
 }
 
 // Host dominance is computed from the retained canonical-site window. A sibling
@@ -1059,4 +729,41 @@ func repeatedHostMembership(window []repeatedObservation, uri, canonical, epoch 
 		}
 	}
 	return h
+}
+
+func (lookup *EvidenceClassifier) Reference(uri string) (int64, error) { return lookup.reference(uri) }
+func (lookup *EvidenceClassifier) Source(id int64) (bool, error)       { return lookup.source(id) }
+
+// ForCandidate bounds decoded provenance state to a small batch cache or the
+// current candidate's already-supported provenance vector. Rebuilding a cache
+// changes no classification and retains no page content across deliveries.
+func (c *EvidenceClassifier) ForCandidate(origins int) *EvidenceClassifier {
+	limit := max(32, origins+2)
+	if len(c.sources)+origins+2 > limit || len(c.references)+2 > 32 {
+		return c.analyzer.NewClassifier(c.tx)
+	}
+	return c
+}
+
+// BuildHostRouting reuses the exact-host membership calculation. Grouping first
+// keeps normalization linear in the retained window even with many subdomains.
+func BuildHostRouting(window []repetition.Observation, canonical, epoch string, settings repetition.Settings) HostRouting {
+	grouped := map[string][]repetition.Observation{}
+	for _, observation := range window {
+		name := repeatedHostname(observation.URI)
+		grouped[name] = append(grouped[name], observation)
+	}
+	routing := HostRouting{Format: 1, Epoch: epoch, Hosts: map[string]string{}}
+	for name, observations := range grouped {
+		last := observations[len(observations)-1]
+		membership := repeatedHostMembership(observations, last.URI, canonical, epoch, settings)
+		routing.Hosts[name] = membership.Family
+	}
+	return routing
+}
+
+// RepeatedHostMembership shares the exact-host calculation with native source
+// owners; canonical-site aggregation must not give siblings each other's pages.
+func RepeatedHostMembership(window []repetition.Observation, uri, canonical, epoch string, settings repetition.Settings) repetition.Host {
+	return repeatedHostMembership(window, uri, canonical, epoch, settings)
 }

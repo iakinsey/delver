@@ -77,7 +77,7 @@ func processingFamilyFixture(tb testing.TB, s *Store, count int) {
 			host := fmt.Sprintf("member-%d.test", page%8)
 			uri := fmt.Sprintf("http://%s/%d/%d", host, family, page)
 			f.Observations = append(f.Observations, TrapMeasurement{Site: host, URI: uri, Novelty: .1, Links: 20})
-			r.Evidence = append(r.Evidence, repeatedEvidence{Site: host, repeatedObservation: repeatedObservation{URI: uri, Event: fmt.Sprintf("event-%d-%d", family, page), Family: f.ID, Eligible: true}})
+			r.Evidence = append(r.Evidence, repeatedEvidence{Site: host, Observation: repeatedObservation{URI: uri, Event: fmt.Sprintf("event-%d-%d", family, page), Family: f.ID, Eligible: true}})
 		}
 		if err := s.db.Update(func(tx *badger.Txn) error {
 			if err := write(tx, "trap/family/"+f.ID, f); err != nil {

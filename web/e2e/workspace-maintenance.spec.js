@@ -224,10 +224,20 @@ for (const layout of ["desktop", "mobile"]) {
     await expect(
       page.getByLabel("Frontier storage", { exact: true }),
     ).toBeVisible();
-    for (const [button, action] of [
-      ["Reclaim obsolete storage", "storage_reclaim"],
-      ["Convert stored history", "history_convert"],
-    ]) {
+    const storage = await api(request, "storage_status", {
+      crawl_id: record.id,
+    });
+    const actions = [["Convert stored history", "history_convert"]];
+    if (storage.backend === "origin-first-v1") {
+      await expect(page.getByText("Automatic", { exact: true })).toBeVisible();
+      if (storage.legacy_storage?.present)
+        actions.unshift(["Reclaim legacy storage", "storage_reclaim"]);
+      else
+        await expect(
+          page.getByRole("button", { name: /^Reclaim .* storage$/ }),
+        ).toHaveCount(0);
+    } else actions.unshift(["Reclaim obsolete storage", "storage_reclaim"]);
+    for (const [button, action] of actions) {
       await page.getByRole("button", { name: button, exact: true }).click();
       await expect
         .poll(
@@ -259,9 +269,12 @@ for (const layout of ["desktop", "mobile"]) {
       JSON.stringify(parsed).replace('"LARGE_INTEGER"', "18446744073709551615"),
     );
     const store = parsed.resources.find(
-        (r) => r.type === "frontier_store",
+        (r) => r.type === "frontier_store" || r.type === "origin_backlog",
       ).name,
-      sink = parsed.workers.find((w) => w.type === "jsonl_sink").name;
+      sink = (
+        parsed.workers.find((w) => w.type === "frontier_next_processor") ||
+        parsed.workers.find((w) => w.type === "jsonl_sink")
+      ).name;
     await page
       .getByLabel(`Reclamation interval: ${store}`, { exact: true })
       .fill("50s");

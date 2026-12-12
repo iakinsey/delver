@@ -42,12 +42,28 @@ func (w *Worker) publicationTiming(name string, start time.Time) {
 	}
 }
 
-func (w *Worker) publishBatches(ctx context.Context, storage reservationBatcher, output publicationBatchQueue, candidates []frontier.Candidate, remaining int, scores map[string]float64) (publicationResult, error) {
+func (w *Worker) publishBatches(ctx context.Context, storage reservationBatcher, output publicationBatchQueue, candidates []frontier.Candidate, remaining int, scores map[string]float64, selectionTime ...*time.Duration) (publicationResult, error) {
 	r := publicationResult{remaining: remaining}
+	var selecting time.Time
+	var selectedFor time.Duration
+	stopSelection := func() {
+		if !selecting.IsZero() {
+			selectedFor += time.Since(selecting)
+			selecting = time.Time{}
+		}
+	}
+	startSelection := func() { stopSelection(); selecting = time.Now() }
+	defer func() {
+		stopSelection()
+		if len(selectionTime) > 0 && selectionTime[0] != nil {
+			*selectionTime[0] += selectedFor
+		}
+	}()
 	for len(candidates) > 0 && r.remaining > 0 {
 		if err := ctx.Err(); err != nil {
 			return r, err
 		}
+		startSelection()
 		choices := []publicationChoice{}
 		hosts := map[string]bool{}
 		step, repeated, last := w.step, w.repeatedStep, w.lastHost
@@ -110,16 +126,18 @@ func (w *Worker) publishBatches(ctx context.Context, storage reservationBatcher,
 		for i, c := range choices {
 			rows[i] = c.candidate
 		}
+		stopSelection()
 		start := time.Now()
 		reserved, reserveErr := storage.ReserveBatch(ctx, rows)
 		w.publicationTiming("publication_reservation", start)
+		startSelection()
 		if len(reserved) > len(choices) {
 			for _, c := range choices {
 				c.cancel()
 			}
 			return r, errors.New("reservation batch returned invalid prefix")
 		}
-		ordinaryRejection := errors.Is(reserveErr, frontier.ErrCooling) || errors.Is(reserveErr, frontier.ErrTrapExcluded) || errors.Is(reserveErr, frontier.ErrDispatchBudget)
+		ordinaryRejection := errors.Is(reserveErr, frontier.ErrCooling) || errors.Is(reserveErr, frontier.ErrTrapExcluded) || errors.Is(reserveErr, frontier.ErrDispatchBudget) || errors.Is(reserveErr, frontier.ErrStaleCandidate)
 		// Restore unprocessed suffix rows in exactly their original relative
 		// order. Restore even the rejection temporarily: its position anchors
 		// any later queue-prefix restoration. It is filtered before selection
@@ -131,7 +149,9 @@ func (w *Worker) publishBatches(ctx context.Context, storage reservationBatcher,
 			copy(candidates[at+1:], candidates[at:])
 			candidates[at] = choices[i].candidate
 		}
+		stopSelection()
 		queueErr := w.flushPublication(ctx, storage, output, reserved, &r)
+		startSelection()
 		for i := 0; i < len(reserved); i++ {
 			choices[i].cancel()
 		}
@@ -171,6 +191,11 @@ func (w *Worker) publishBatches(ctx context.Context, storage reservationBatcher,
 		}
 		r.rejected++
 		switch {
+		case errors.Is(reserveErr, frontier.ErrStaleCandidate):
+			r.reason = "candidate changed"
+			if w.Flow != nil {
+				w.Flow.Counter("selection_stale", 1)
+			}
 		case errors.Is(reserveErr, frontier.ErrCooling):
 			r.cooling++
 			r.reason = "host cooldown"

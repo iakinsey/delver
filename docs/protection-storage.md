@@ -59,6 +59,17 @@ erasure or certification of externally managed backups.
 
 ## Frontier reclamation and audit
 
+Resident frontier storage uses Pebble's automatic compaction. Value-log
+reclamation settings and **Reclaim legacy storage** apply to the retained Badger
+handoff source; the action is absent when that source has no database. Native
+storage reports its allocated bytes without Badger discard estimates.
+
+Resident audits use format 2: a short barrier pins the committed view of every
+owner, then releases the owners before streaming namespace counts and a checksum
+of primary live keys and values. No values, URLs or page content are exported.
+Retained-version statistics and a decoded staged-record census are explicitly
+unavailable in this format. The duplicate analyzer below accepts legacy format 1.
+
 Physical garbage collection is independent of record expiration. Permanent retention
 keeps live records; superseded versions may still be reclaimed. Guided and expert
 configuration expose interval (default 30s), work budget (2s), and maximum files per

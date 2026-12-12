@@ -199,3 +199,176 @@ Individual workloads are selectable through normal `go test -bench` commands:
 Production-build allocation allowance is checked by
 `TestInspectionTransientAllowance`; race builds retain reservation, cancellation,
 misleading-length, decompression and fallback correctness checks separately.
+
+Connected native seed-admission workers also transfer ownership to durable staging;
+only the recurring publisher drains the shared backlog. Standalone admission keeps
+its immediate-drain behavior. Removing or reordering fixed seeds preserves the
+source publication checkpoint; adding a seed retains reset/publication semantics.
+
+Candidate and repeated-staging scans count physical index keys, including deleted
+keys, against their pass budgets. They inspect only the snapshot's latest version
+of a key and continue with seek cursors, preventing a database iterator from hiding
+an unbounded tombstone scan inside one seek. Deleted staging routes advance the
+existing receipt-chunk cursor without creating an admission or acknowledgment for
+an absent payload. Cooling checks precede loading full fresh candidates; independent
+origins within a canonical site keep separate eligibility.
+
+Publisher timings include selection, total maintenance, and routing, projection,
+parked work, retry, recrawl and discovery maintenance phases. Histograms expose
+p99 alongside existing percentiles. Run-cumulative `timing_*_count`,
+`timing_*_over_10ms`, and `timing_*_over_100ms` counters retain observation counts
+and threshold crossings across restarts, beyond the rolling sample window.
+Rolling percentile samples restart with the process. These measurements include
+locks and synchronous storage work.
+
+Capacity-deferred discoveries remain in the receipt window without forcing ready
+known-path and provenance updates into individual transactions. Projected batch
+headroom counts each new URL once; the transaction still checks authoritative
+capacity and protection, with the existing rollback and single-record fallback.
+The request queue's length uses its existing transactional pending/leased counts;
+legacy queues retain the existing count reconciliation fallback. The length
+lookup adds no stored index or durability boundary.
+
+The focused reproductions are runnable with
+`go test ./frontier -run '^$' -bench BenchmarkMixedCapacityAdmission -benchtime=1x`
+and `go test ./queue -run '^$' -bench BenchmarkCrawlLengthAfterTerminalHistory -benchtime=100x`.
+Their synthetic state uses isolated temporary storage and makes no network requests.
+
+Queue-capacity checks have a separate `publisher_capacity` timing. Selection
+includes its initial preparation reads, but capacity-only no-op calls do not
+dilute selection percentiles. Early selection errors remain measured.
+
+Native host/retry lookup keeps conservative in-memory endpoints for five existing
+ordered indexes. It skips obsolete keys outside those spans. Insertions expand
+spans before commit; failed transactions can widen a span but cannot omit live
+records. Older read snapshots bypass bounds rebuilt from a newer snapshot.
+Endpoint strings are rounded outward at 4 KiB, with at most twenty strings across
+the active bounds and concurrent-insertion capture. No endpoint metadata is saved.
+
+Bounds are rebuilt at open, through the existing physical-maintenance cadence,
+and after protection cleanup. Refresh keeps the previous conservative bounds
+available while reading endpoints. Purge invalidates them before deleting data;
+interruption falls back to ordinary indexed scanning. Runtime refresh time is
+reported as `publisher_index_span_rebuild`. Queue/HTTP admission and protection
+checks remain authoritative.
+
+Discovery windows of at most 128 records can commit frontier admission and staging
+receipts/cursors together in the frontier database. Mixed windows retain work
+that lacks site capacity. Authoritative budget, trap, capacity, policy, and
+transaction-size rejections roll back the complete window before the existing
+fallback runs. Frontier reservations, request-queue commits, and publication
+acknowledgments retain their separate durable boundaries.
+
+## Resident origin-first frontier
+
+New guided runs use the resident, sharded `origin-first-v1` backend registered by
+`crawler.RegisterNative`. Pebble owns frontier persistence; SQLite remains the
+report store. Worker and queue interfaces are unchanged. Selection reads bounded
+active origin heads, while routing, projection and retirement retain separate
+durable continuations and debt measurements.
+
+Saved legacy runs migrate through the serialized `frontier_migrate` workspace
+operation. `origin_restore` reverse-projects current native state, including work
+completed after cutover. Registry versions fence binaries that cannot interpret
+the active backend or retained archives. Neither direction restores an obsolete
+snapshot or authorizes opening live database files from another process.
+
+See [Resident origin frontier](../originfrontier/README.md) for the current runtime,
+maintenance and validation commands. The catalog below is the earlier Badger
+implementation retained for legacy migration and reproducible comparisons; it is
+not the default resident backend.
+
+## Legacy origin catalog
+
+Origin-first scheduling keeps pending order within each HTTP origin and stores
+ordered origin heads with committed readiness timestamps. Canonical sites still
+own traversal credit and aggregate budgets. Cooling changes the origin timestamp
+and its delayed-directory entry, rather than removing/recreating all ordered
+heads. Directory subtrees record their earliest ready time, allowing selection to skip
+cooling groups before decoding candidates. Deadline expiry
+therefore needs no transaction or synchronous write on the selection path. Retry,
+reserved-recovery and repeated-page streams retain their existing shares. Recovery
+has its own ordered live-ID index; deleted reservation history is not scanned.
+
+Migration builds and verifies numeric-ID URL records in transactions of at most
+128 records while the current selector remains available. The owning workspace
+operation then activates the selector and retires duplicate legacy candidate
+payloads in bounded passes. Quarantined legacy records remain the responsibility
+of protection cleanup. Ordinary lookups read the canonical payload after cutover;
+reporting and reclassification use encoded, deletion-safe numeric-ID cursors.
+
+The serialized `origin_migrate` operation fences workspace format 4 before any
+new metadata is written. `origin_restore` removes that fence only after all stores
+are compatible with older applications.
+Restoration requires a settled run and projects current state, including work
+completed after activation, into legacy indexes. It does not restore an old data
+snapshot. Pending protection cleanup can prevent restoration from completing;
+blocked canonical records cannot be copied into legacy storage.
+Both actions use `/crawls/command` with `action`, `crawl_id`, `run_id`,
+`revision`, and an idempotent operation `id`; there are no separate format-operation
+endpoints. Configuration's Storage maintenance section displays their progress
+and supports cancellation and resuming interrupted operations.
+
+Focused native regressions run with
+`go test ./frontier ./application ./worker/frontierworker -run 'Origin|Native|FrontierChunk'`.
+The canonical admission workload is selectable with
+`go test ./frontier -run '^$' -bench BenchmarkOriginMixedCapacityAdmission -benchtime=1x`.
+`TestOriginCatalogRealMigrationRoundTrip` requires an explicitly registered private
+clone through `DELVER_ORIGIN_REAL_MIGRATION=1`, `DELVER_ORIGIN_REPLAY_ROOT`, and
+`DELVER_ORIGIN_MIGRATION_CLONE`. It never creates network workers or mutates the
+verified baseline. `TestWorkspaceOriginDeployedBinaryFormatFence` accepts the
+preserved deployed executable through `DELVER_ORIGIN_BASELINE_BINARY` and uses
+an empty synthetic workspace. Generated captures and proofs remain outside Git.
+
+Native selection uses a read snapshot published after successful owner mutations.
+Completed writes are visible before their callers return; an in-flight commit
+does not force each selection read to wait for a new Badger snapshot. Borrowed
+views are serialized per transaction, retired after their last reader, and
+released before database shutdown. Reservations and policy fences still validate
+current authoritative state. No URL/head cache is added. Timing maxima are
+retained as bounded `timing_*_max_ns` counters alongside threshold counts.
+`session_max_ms` records each metric’s maximum since controller creation;
+`max_ms` remains the maximum of its bounded recent sample window. History scans
+use independent views, and custom frontier resources retain their interfaces.
+Frontier counters include projection revision, projected revision, pending
+revision positions, and routing target/completed revisions with an active flag.
+These are constant-size reads of existing checkpoints. Pending projection positions
+include gaps removed by protection; they are not counts of saved pages. Compare
+their progress alongside staged counts and queue ages when checking maintenance
+debt.
+
+`report_response` measures the synchronous report receipt after response headers,
+including writer admission and commit. `report_redirect` measures recording a
+redirect destination before following it. Both timings include failed writes;
+they are local storage costs, rather than remote header or body latency. These
+receipts retain their existing deadlines and durability. `frontier_report`
+separately measures the later extracted-record and discovery projection.
+Native file queues expose `file_queue_put_wait`, `file_queue_put_sync`,
+`file_queue_receipt_wait`, and `file_queue_receipt_sync`. Wait measures queue
+mutex admission; sync measures the individual file sync. Capacity rejection
+records a wait without a sync. Measurements run after releasing queue ownership
+and retain the existing write, receipt, and replay behavior.
+
+Additional opt-in gates use the ordinary Go runner:
+
+```sh
+# Retained URL payload/lookup growth: 1M, 10M and 100M; no network workers.
+make test-origin-history-scale VALIDATION_ROOT=/private/validation
+# Independently grow to 1M active origins, retaining only 1,000 cold URLs.
+make test-origin-active-scale VALIDATION_ROOT=/private/validation
+# Registered, protection-sanitized real-data clone; never the baseline itself.
+DELVER_ORIGIN_REPLAY_ROOT=/private/capture \
+DELVER_ORIGIN_MIGRATION_CLONE=/private/capture/clone make test-origin-migration
+```
+
+Both million-URL lifecycle targets first verify the legacy active-index rebuild,
+then migrate and exercise native retry, purge, expiry and process-death recovery.
+Set `DELVER_FRONTIER_LEGACY=1` when explicitly testing the legacy lifecycle.
+Retained-state model timings do not establish network throughput or live latency
+acceptance. Generated captures, measurements and migration evidence stay outside
+Git.
+
+The scale runner also accepts `DELVER_ORIGIN_HISTORY_LIMIT` and
+`DELVER_ORIGIN_ACTIVE_ORIGINS` for individually selectable smaller reproductions.
+Both paths enforce the existing 512 MiB live-heap and 2 GiB RSS guards. They use
+synthetic addresses without starting network workers.

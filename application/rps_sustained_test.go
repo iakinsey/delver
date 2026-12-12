@@ -13,6 +13,7 @@ import (
 	"github.com/iakinsey/delver/repetition"
 	"github.com/iakinsey/delver/report"
 	"github.com/iakinsey/delver/trap"
+	"github.com/iakinsey/delver/types/features"
 	"github.com/iakinsey/delver/types/message"
 	"github.com/iakinsey/delver/worker"
 
@@ -66,6 +67,14 @@ func (f *rpsFailureLog) snapshot() []map[string]interface{} {
 func (s *rpsMeasuredStore) OutcomeAnalysis(ctx context.Context, id string, c message.CompositeAnalysis, links []string) error {
 	s.failures.record(c)
 	return s.times.measure(ctx, s.caller+".outcome", func() error { return s.Store.OutcomeAnalysis(ctx, id, c, links) })
+}
+func (s *rpsMeasuredStore) AccumulateAnalysis(ctx context.Context, id string, c message.CompositeAnalysis, links features.URIs) (blocked bool, err error) {
+	s.failures.record(c)
+	err = s.times.measure(ctx, s.caller+".analysis", func() error {
+		blocked, err = s.Store.AccumulateAnalysis(ctx, id, c, links)
+		return err
+	})
+	return
 }
 func (s *rpsMeasuredStore) ObserveTrap(ctx context.Context, o trap.Observation) (blocked bool, err error) {
 	err = s.times.measure(ctx, s.caller+".trap", func() error { blocked, err = s.Store.ObserveTrap(ctx, o); return err })
@@ -168,13 +177,24 @@ func rpsWrite(t testing.TB, name string, value interface{}) {
 		t.Fatal(err)
 	}
 }
+
+func rpsWriteMeasured(t testing.TB, name string, cpu float64, allocated uint64, value map[string]interface{}) {
+	value["cpu_seconds_measured"] = cpu
+	value["allocated_bytes_measured"] = allocated
+	options := map[string]string{}
+	for _, key := range []string{"DELVER_DIAG_LINKS", "DELVER_DIAG_KNOWN_LINKS", "DELVER_DIAG_KNOWN_ORIGINS", "DELVER_DIAG_FINITE_PAGES", "DELVER_DIAG_FETCH_PHASE_ONLY"} {
+		options[key] = os.Getenv(key)
+	}
+	value["fixture_options"] = options
+	rpsWrite(t, name, value)
+}
 func TestRPSSustainedPipeline(t *testing.T) {
-	for _, variant := range []string{"small", "backlog", "cleanup"} {
+	for _, variant := range []string{"small", "backlog", "cleanup", "host_prefix"} {
 		t.Run(variant, func(t *testing.T) { runRPSSustained(t, variant) })
 	}
 }
 func BenchmarkRPSSustainedPipeline(b *testing.B) {
-	for _, variant := range []string{"small", "backlog", "cleanup"} {
+	for _, variant := range []string{"small", "backlog", "cleanup", "host_prefix"} {
 		b.Run(variant, func(b *testing.B) {
 			var sum rpsMeasurement
 			for i := 0; i < b.N; i++ {
@@ -221,17 +241,73 @@ func runRPSSustained(t testing.TB, variant string) rpsMeasurement {
 	if variant == "small" {
 		capacity, staged = 256, 0
 	}
-	const links = 16
+	if variant == "host_prefix" {
+		capacity = 100000
+	}
+	finitePages := 0
+	fetchPhaseOnly := os.Getenv("DELVER_DIAG_FETCH_PHASE_ONLY") == "1"
+	if value := os.Getenv("DELVER_DIAG_FINITE_PAGES"); value != "" {
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 128 || n > 100000 {
+			t.Fatal("DELVER_DIAG_FINITE_PAGES must be between 128 and 100000")
+		}
+		if variant != "small" {
+			t.Fatal("finite diagnostic requires the small variant")
+		}
+		finitePages, capacity = n, n
+	}
+	if fetchPhaseOnly && finitePages == 0 {
+		t.Fatal("fetch-phase measurement requires a finite corpus; it is not a staged-drain gate")
+	}
+	links := 16
+	if value := os.Getenv("DELVER_DIAG_LINKS"); value != "" {
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 1 || n > 8192 {
+			t.Fatal("DELVER_DIAG_LINKS must be between 1 and 8192")
+		}
+		links = n
+	}
+	// A stable destination pool reproduces directories which repeatedly publish
+	// already-known URLs. The ordinary fixture retains its unique-link workload.
+	knownLinks := 0
+	if value := os.Getenv("DELVER_DIAG_KNOWN_LINKS"); value != "" {
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 0 || n > links {
+			t.Fatal("DELVER_DIAG_KNOWN_LINKS must be between zero and DELVER_DIAG_LINKS")
+		}
+		knownLinks = n
+	}
+	knownOrigins := 0
+	if value := os.Getenv("DELVER_DIAG_KNOWN_ORIGINS"); value != "" {
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 1 || n > max(1, knownLinks) {
+			t.Fatal("DELVER_DIAG_KNOWN_ORIGINS must be between 1 and the known-link count")
+		}
+		knownOrigins = n
+	}
+	knownURI := func(n int) string {
+		if knownOrigins > 0 {
+			return fmt.Sprintf("http://known-%d.test/page/%d", n%knownOrigins, n)
+		}
+		return fmt.Sprintf("http://known-%d.test/page", n)
+	}
 	times := &diagnosisTimes{values: map[string][]float64{}}
 	failures := &rpsFailureLog{}
 
 	var hits int64
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt64(&hits, 1)
+		delay := 25 * time.Millisecond
+		if variant == "host_prefix" {
+			delay = 250 * time.Millisecond
+			if strings.HasPrefix(r.Host, "busy-") {
+				delay = time.Second
+			}
+		}
 		select {
 		case <-r.Context().Done():
 			return
-		case <-time.After(25 * time.Millisecond):
+		case <-time.After(delay):
 		}
 		if strings.Contains(r.Host, "blocked.invalid") {
 			t.Error("blocked destination fetched")
@@ -239,10 +315,24 @@ func runRPSSustained(t testing.TB, variant string) rpsMeasurement {
 
 		w.Header().Set("Content-Type", "text/html")
 		identity := sha256.Sum256([]byte(r.URL.String()))
-		fmt.Fprintf(w, "<title>Fixture %x</title><p>%s</p>", identity[:8], strings.Repeat(fmt.Sprintf("%x", identity), 96))
+		fmt.Fprintf(w, "<title>Fixture %x</title><p>%s</p>", identity[:8], strings.Repeat(fmt.Sprintf("%x ", identity), 96))
 		for j := 0; j < links; j++ {
+			if j < knownLinks {
+				fmt.Fprintf(w, `<a href="%s">child</a>`, knownURI(j))
+				continue
+			}
+			if finitePages > 0 {
+				index := 0
+				_, _ = fmt.Sscanf(r.Host, "initial-%d.test", &index)
+				fmt.Fprintf(w, `<a href="http://initial-%d.test/page">child</a>`, (index*17+j+1)%finitePages)
+				continue
+			}
 			target := sha256.Sum256([]byte(fmt.Sprintf("%s/%d", r.URL.String(), j)))
-			fmt.Fprintf(w, `<a href="http://next-%x.test/page">child</a>`, target[:12])
+			if variant == "host_prefix" && j < 12 {
+				fmt.Fprintf(w, `<a href="http://busy-%d.test/%x">child</a>`, j%2, target[:12])
+			} else {
+				fmt.Fprintf(w, `<a href="http://next-%x.test/page">child</a>`, target[:12])
+			}
 		}
 
 	}))
@@ -305,9 +395,44 @@ func runRPSSustained(t testing.TB, variant string) rpsMeasurement {
 		t.Fatal(err)
 	}
 	preload := func(ctx context.Context) error {
+		if finitePages > 0 {
+			// Seed only compact analysis metadata for the common provenance.
+			// Ordinary independent content stays unconfirmed and is not excluded.
+			signature := make([]uint64, 64)
+			for i := range signature {
+				signature[i] = uint64(i + 1)
+			}
+			c := message.CompositeAnalysis{FetcherResponse: message.FetcherResponse{FetcherRequest: message.FetcherRequest{URI: "http://prior.test/page"}, Success: true, HTTPCode: 200}, Features: map[string]interface{}{
+				features.TextField:        "Harmless synthetic directory source for a reproducible local workload",
+				features.AdversarialField: features.Adversarial{Structure: &trap.Observation{Signature: signature, Tokens: 80}},
+			}}
+			if err := fixture.AnalyzeRepeated(ctx, "initial-provenance", c, []string{"http://fixture-destination.test/"}, 0); err != nil {
+				return err
+			}
+		}
+		for i := 0; i < knownLinks; i++ {
+			request := message.FetcherRequest{URI: knownURI(i)}
+			if err := fixture.Admit(ctx, request); err != nil {
+				return err
+			}
+			rows, _, err := fixture.Pending(ctx, "", 1)
+			if err != nil || len(rows) != 1 {
+				return fmt.Errorf("known fixture request unavailable: %v", err)
+			}
+			request = rows[0].Request
+			if err := fixture.Outcome(message.FetcherResponse{FetcherRequest: request, Success: true}); err != nil {
+				return err
+			}
+		}
 		initial := make([]message.FetcherRequest, capacity)
 		for i := range initial {
 			initial[i] = message.FetcherRequest{URI: fmt.Sprintf("http://initial-%d.test/page", i)}
+			if finitePages > 0 {
+				initial[i].Origin = "http://prior.test/page"
+			}
+			if variant == "host_prefix" && i < capacity*95/100 {
+				initial[i].URI = fmt.Sprintf("http://busy-%d.test/initial-%d", i%2, i)
+			}
 		}
 		if err := fixture.StageDiscovery(ctx, "initial", initial); err != nil {
 			return err
@@ -334,6 +459,39 @@ func runRPSSustained(t testing.TB, variant string) rpsMeasurement {
 	}
 	if err := preload(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if os.Getenv("DELVER_RPS_ORIGIN_FRONTIER") == "1" {
+		fixture.SetProtection(policy)
+		for {
+			state, err := fixture.PrepareOriginCatalog(context.Background(), 128)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state.Phase == "ready" {
+				break
+			}
+		}
+		for {
+			state, err := fixture.VerifyOriginCatalog(context.Background(), 128)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state.Verified {
+				break
+			}
+		}
+		if err := fixture.ActivateOriginCatalog(context.Background(), func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			state, err := fixture.CompactOriginCatalog(context.Background(), 128)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state.Compacted {
+				break
+			}
+		}
 	}
 	fixtureCounts, err := fixture.Counts()
 	if err != nil {
@@ -461,6 +619,7 @@ func runRPSSustained(t testing.TB, variant string) rpsMeasurement {
 	var warmCaptured bool
 	var warmGC uint32
 	var warmCleanup int64
+	finiteCompleted := false
 	for time.Since(started) < seconds {
 		snap := s.control.snapshot()
 		if !warmCaptured && time.Since(started) >= warmup {
@@ -473,6 +632,19 @@ func runRPSSustained(t testing.TB, variant string) rpsMeasurement {
 			warmCleanup = atomic.LoadInt64(&cleanupScanned)
 		}
 		samples = append(samples, map[string]interface{}{"seconds": time.Since(started).Seconds(), "snapshot": snap, "http_hits": atomic.LoadInt64(&hits)})
+		if finitePages > 0 && snap.Fetch != nil && snap.Fetch.Totals.Successes >= int64(finitePages+1) && snap.Frontier["pending_and_active"] == 0 && (fetchPhaseOnly || snap.Frontier["deferred_discoveries"] == 0) {
+			settled := snap.Fetch.Active == 0 && snap.Fetch.NetworkActive == 0
+			for _, name := range []string{"requests", "fetched", "analyzed", "results", "seeds"} {
+				settled = settled && snap.Queues[name] == 0
+			}
+			for _, name := range []string{"fetch", "extract", "discover", "save", "admit_seeds", "starting_urls"} {
+				settled = settled && snap.Workers[name].Active == 0
+			}
+			if settled {
+				finiteCompleted = true
+				break
+			}
+		}
 		time.Sleep(250 * time.Millisecond)
 	}
 	final := s.control.snapshot()
@@ -495,6 +667,15 @@ func runRPSSustained(t testing.TB, variant string) rpsMeasurement {
 		t.Fatal(e)
 	default:
 	}
+	profileView, profileErr := actual.RepeatedPages(ctx, "", "", 1)
+	if profileErr != nil {
+		t.Fatal(profileErr)
+	}
+	completedAnalyses := final.Frontier["terminal_outcomes"] - int64(knownLinks)
+	rpsWrite(t, variant+"-profile-coverage", map[string]interface{}{"coverage": profileView.Coverage, "completed_analyses": completedAnalyses, "fetch_successes": final.Fetch.Totals.Successes, "note": "Inspection after measurement, before shutdown; queued fetches are not analyzed yet; no page bodies retained"})
+	if knownOrigins > 0 && profileView.Coverage["eligible"] < completedAnalyses*95/100 {
+		t.Fatal("bounded-destination fixture did not exercise repeated-page analysis", profileView.Coverage)
+	}
 	s.control.mu.Lock()
 	controller := s.control.prepared.flow
 	s.control.mu.Unlock()
@@ -511,9 +692,15 @@ func runRPSSustained(t testing.TB, variant string) rpsMeasurement {
 	runtime.GC()
 	var liveMem runtime.MemStats
 	runtime.ReadMemStats(&liveMem)
-	rpsWrite(t, variant, map[string]interface{}{"fixture_failures": failures.snapshot(), "network_timeouts": map[string]string{"request": app.Config.HTTPClient.Timeout.String(), "connect": app.Config.HTTPClient.ConnectTimeout.String(), "headers": app.Config.HTTPClient.HeaderTimeout.String(), "body": app.Config.HTTPClient.BodyTimeout.String()}, "variant": variant, "pid": os.Getpid(), "gomaxprocs": runtime.GOMAXPROCS(0), "protection_rules_version": policy.Snapshot().RulesVersion, "retain_text_content": app.Config.RetainTextContent, "cleanup_records_scanned": atomic.LoadInt64(&cleanupScanned), "cleanup_records_measured": atomic.LoadInt64(&cleanupScanned) - warmCleanup, "gc_cycles_measured": measuredMem.NumGC - warmGC, "storage_root": root, "elapsed_seconds": elapsed.Seconds(), "warmup_seconds": warmup.Seconds(), "runtime_started_unix_seconds": float64(started.UnixNano()) / 1e9, "capacity": capacity, "initial_staged": staged, "minimum_staged_key_value_bytes": minimumStagedBytes, "cache_budget_bytes": cacheBytes, "links_per_page": links, "samples": samples, "final": final, "phase_times": times.snapshot(), "http_hits": atomic.LoadInt64(&hits), "close_seconds": closeDuration.Seconds(), "shutdown": shutdown, "io_before": string(beforeIO), "io_after": string(afterIO), "heap_bytes": mem.HeapAlloc, "shutdown_live_heap_bytes": liveMem.HeapAlloc, "shutdown_heap_sys_bytes": liveMem.HeapSys, "shutdown_heap_idle_bytes": liveMem.HeapIdle, "shutdown_heap_released_bytes": liveMem.HeapReleased, "goroutines": runtime.NumGoroutine(), "intervention": os.Getenv("DELVER_RPS_INTERVENTION"), "measurement_note": "Phase times are inclusive and overlap across workers. Setup excluded; shutdown timing reported separately. Experiments alter only the test wrapper."})
+	rpsWriteMeasured(t, variant, measuredCPU, measuredAlloc, map[string]interface{}{"fixture_failures": failures.snapshot(), "network_timeouts": map[string]string{"request": app.Config.HTTPClient.Timeout.String(), "connect": app.Config.HTTPClient.ConnectTimeout.String(), "headers": app.Config.HTTPClient.HeaderTimeout.String(), "body": app.Config.HTTPClient.BodyTimeout.String()}, "origin_frontier": os.Getenv("DELVER_RPS_ORIGIN_FRONTIER") == "1", "variant": variant, "pid": os.Getpid(), "gomaxprocs": runtime.GOMAXPROCS(0), "protection_rules_version": policy.Snapshot().RulesVersion, "retain_text_content": app.Config.RetainTextContent, "cleanup_records_scanned": atomic.LoadInt64(&cleanupScanned), "cleanup_records_measured": atomic.LoadInt64(&cleanupScanned) - warmCleanup, "gc_cycles_measured": measuredMem.NumGC - warmGC, "storage_root": root, "elapsed_seconds": elapsed.Seconds(), "warmup_seconds": warmup.Seconds(), "runtime_started_unix_seconds": float64(started.UnixNano()) / 1e9, "capacity": capacity, "initial_staged": staged, "minimum_staged_key_value_bytes": minimumStagedBytes, "cache_budget_bytes": cacheBytes, "links_per_page": links, "samples": samples, "final": final, "phase_times": times.snapshot(), "http_hits": atomic.LoadInt64(&hits), "close_seconds": closeDuration.Seconds(), "shutdown": shutdown, "io_before": string(beforeIO), "io_after": string(afterIO), "heap_bytes": mem.HeapAlloc, "shutdown_live_heap_bytes": liveMem.HeapAlloc, "shutdown_heap_sys_bytes": liveMem.HeapSys, "shutdown_heap_idle_bytes": liveMem.HeapIdle, "shutdown_heap_released_bytes": liveMem.HeapReleased, "goroutines": runtime.NumGoroutine(), "intervention": os.Getenv("DELVER_RPS_INTERVENTION"), "measurement_note": "Phase times are inclusive and overlap across workers. Setup excluded; shutdown timing reported separately. Experiments alter only the test wrapper."})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if finitePages > 0 && !finiteCompleted {
+		t.Fatal("finite fixture did not settle; all URL and discovery ownership must drain")
+	}
+	if finitePages > 0 && final.Fetch.Totals.Successes != int64(finitePages+1) {
+		t.Fatal("finite fixture did not fetch each expected URL exactly once", final.Fetch.Totals.Successes, finitePages+1)
 	}
 	// Validate after measurement so failure checks cannot perturb its timing.
 	for _, sample := range samples {

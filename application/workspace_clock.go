@@ -9,7 +9,12 @@ func (w *Workspace) accountTimeLocked(record *CrawlRecord, slot *crawlSlot, now 
 		delta := now.Sub(slot.clockMark)
 		if delta > 0 {
 			record.Runs[len(record.Runs)-1].Elapsed += int64(delta)
-			w.dirty = true
+			w.clockDirty = true
+			if w.clocks == nil {
+				w.clocks = map[string]runClock{}
+			}
+			latest := record.Runs[len(record.Runs)-1]
+			w.clocks[record.ID] = runClock{Run: latest.ID, Elapsed: latest.Elapsed}
 		}
 	}
 	slot.clockMark = now

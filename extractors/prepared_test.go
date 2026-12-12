@@ -3,6 +3,7 @@ package extractors
 import (
 	"context"
 	"github.com/iakinsey/delver/config"
+	"github.com/iakinsey/delver/site"
 	"github.com/iakinsey/delver/trap"
 	"github.com/iakinsey/delver/types/features"
 	"github.com/iakinsey/delver/types/message"
@@ -37,6 +38,10 @@ func TestPreparedAnalysisMatchesIndependentExtractors(t *testing.T) {
 			a, e := NewAdversarialExtractorWithConfig(config.LoadConfig()).(*adversarialExtractor).PerformContext(ctx, f, c)
 			if e != nil {
 				t.Fatal(e)
+			}
+			observation := a.(features.Adversarial).Structure
+			if observation == nil || observation.URI != c.EffectiveURI || observation.Site != site.Key(c.EffectiveURI) {
+				t.Fatalf("structure must describe the final response, got %+v", observation)
 			}
 			return u, a
 		}

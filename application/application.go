@@ -275,19 +275,32 @@ func Run(ctx context.Context, app config.Application) (err error) {
 			_, old := os.Stat(path + ".fetch.json")
 			partial = old == nil
 		}
-		prepared.reporting, err = report.Open(path+".report.sqlite", partial)
+		opener := report.Open
+		for _, definition := range app.Workers {
+			// Only the native built-in maintenance job owns explicit WAL
+			// checkpoints. Legacy and custom pipelines retain automatic ones.
+			if definition.Type == "frontier_next_projection" {
+				opener = report.OpenForMaintenance
+				break
+			}
+		}
+		prepared.reporting, err = opener(path+".report.sqlite", partial)
 		if err != nil {
 			return err
 		}
 		prepared.reporting.SetProtection(app.Config.HTTPClient.Protection)
 		prepared.app.Config.HTTPClient.Reporter = prepared.reporting
-		if err = seedReport(ctx, prepared); err != nil {
-			return err
-		}
 	}
 
 	for _, r := range app.Resources {
 		CreateResource(r, prepared)
+	}
+	// Resources may restore native report ownership before seed receipts are
+	// replayed. This still completes before any worker starts.
+	if prepared.reporting != nil {
+		if err = seedReport(ctx, prepared); err != nil {
+			return err
+		}
 	}
 	if ctx.Value(runtimeKey{}) != nil {
 		q, _ := prepared.resources[config.TransformerQueueName].(queue.Queue)
@@ -349,30 +362,8 @@ func Run(ctx context.Context, app config.Application) (err error) {
 			}
 		}
 	}
-	retained := map[types.UUID]bool{}
-	canReconcile := true
-	for _, r := range prepared.resources {
-		if source, ok := r.(interface{ ReferencedObjects() ([]types.UUID, error) }); ok {
-			refs, err := source.ReferencedObjects()
-			if err != nil {
-				canReconcile = false
-				break
-			}
-			for _, key := range refs {
-				retained[key] = true
-			}
-		}
-	}
-	if canReconcile {
-		for _, r := range prepared.resources {
-			if store, ok := r.(interface {
-				Reconcile(map[types.UUID]bool) error
-			}); ok {
-				if err := store.Reconcile(retained); err != nil {
-					return err
-				}
-			}
-		}
+	if err := reconcileStartupObjects(prepared.resources); err != nil {
+		return err
 	}
 
 	serviceErrors := make(chan error, len(app.Resources)+2)
@@ -481,10 +472,11 @@ func Run(ctx context.Context, app config.Application) (err error) {
 			control.storageMu.Lock()
 			defer control.storageMu.Unlock()
 		}
+		shutdownErrors.run("repeated projection", func() error { return prepared.flushFinalRepeatedProjection(shutdownCtx) })
 		if control, ok := ctx.Value(runtimeKey{}).(*runtimeControl); ok {
 			// Workers and admission have settled; storage is still open for counts.
 			if control.onFinalSnapshot != nil {
-				control.onFinalSnapshot(control.snapshot())
+				control.onFinalSnapshot(control.finalSnapshot())
 			}
 			control.mu.Lock()
 			control.prepared = nil

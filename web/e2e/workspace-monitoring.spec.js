@@ -189,11 +189,34 @@ test("actual failed queue records can be paged and retried", async ({
       .click();
     const editor = page.getByLabel("Worker pipeline JSON", { exact: true });
     const pipeline = JSON.parse(await editor.inputValue());
-    const sink = pipeline.workers.find((w) => w.name === "save");
-    sink.type = "fixture_failure";
-    sink.parameters = { token };
-    for (const r of pipeline.resources)
-      if (r.type === "file_queue") r.parameters.max_attempts = 1;
+    const template = pipeline.resources.find((r) => r.name === "results");
+    const seeds = pipeline.workers.find(
+      (w) => w.type === "fixed_seed_publisher",
+    );
+    // Exercise an implemented custom worker/queue path. The native processor
+    // writes new results directly; the old save worker only drains recovery.
+    pipeline.resources.push({
+      ...template,
+      name: "failures",
+      parameters: {
+        ...template.parameters,
+        name: "failures",
+        path: template.parameters.path + "-ui-failures",
+        dlq_path: template.parameters.dlq_path + "-ui-failures",
+        max_attempts: 1,
+      },
+    });
+    pipeline.workers.push(
+      { ...seeds, name: "failure-seeds", outbox: "failures" },
+      {
+        name: "failure-sink",
+        type: "fixture_failure",
+        manager: "worker",
+        count: 1,
+        inbox: "failures",
+        parameters: { token },
+      },
+    );
     await editor.fill(JSON.stringify(pipeline, null, 2));
     await page
       .getByRole("button", {
@@ -205,7 +228,7 @@ test("actual failed queue records can be paged and retried", async ({
       .poll(
         async () => {
           const d = await api(request, "detail", { crawl_id: record.id });
-          return d.runtime?.runtime?.queue_states?.results?.failed || 0;
+          return d.runtime?.runtime?.queue_states?.failures?.failed || 0;
         },
         { timeout: 40000 },
       )
@@ -218,7 +241,7 @@ test("actual failed queue records can be paged and retried", async ({
       page.getByText("Caught up. Monitoring continues.", { exact: true }),
     ).toHaveCount(0);
     await page.getByText("Failed records", { exact: true }).click();
-    await page.getByLabel("Queue", { exact: true }).fill("results");
+    await page.getByLabel("Queue", { exact: true }).fill("failures");
     await page.getByRole("button", { name: "Inspect", exact: true }).click();
     await expect(
       page.getByRole("button", { name: "Retry", exact: true }),
@@ -262,8 +285,12 @@ test("actual failed queue records can be paged and retried", async ({
       .getByRole("button", { name: "Logs", exact: true })
       .click();
     await expect(
-      page.getByText("Historical records unavailable", { exact: true }),
+      page.getByRole("region", { name: "Saved crawl records" }),
     ).toBeVisible();
+    await expect(page.locator("tbody tr").first()).toBeVisible();
+    await expect(
+      page.getByText("fixture sink temporarily unavailable", { exact: true }),
+    ).toHaveCount(0);
   } finally {
     await cleanup(request, record);
   }

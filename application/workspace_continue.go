@@ -16,7 +16,7 @@ func effectiveTermination(run CrawlRun) Termination {
 func continuationPipeline(a config.Application) (config.Application, error) {
 	hasFrontier := false
 	for i, r := range a.Resources {
-		if r.Type == "frontier_store" {
+		if r.Type == "frontier_store" || r.Type == "origin_frontier" {
 			hasFrontier = true
 			var p map[string]json.RawMessage
 			if err := json.Unmarshal(r.Parameters, &p); err != nil {
@@ -40,7 +40,7 @@ func continuationPipeline(a config.Application) (config.Application, error) {
 	workers := []config.Worker{}
 	used := map[string]bool{}
 	for _, worker := range a.Workers {
-		if worker.Manager == "job" && worker.Type != "frontier_publisher" && worker.Type != "frontier_cleanup" || timers[worker.Inbox] {
+		if worker.Manager == "job" && !frontierMaintenanceJob(worker.Type) || timers[worker.Inbox] {
 			continue
 		}
 		workers = append(workers, worker)

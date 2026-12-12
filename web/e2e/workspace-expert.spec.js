@@ -92,11 +92,20 @@ test("expert request budget rejects a pipeline without a frontier", async ({
   request,
 }) => {
   const { editor, pipeline } = await expert(page, request);
+  const native = pipeline.resources.find((r) => r.type === "origin_frontier");
+  if (native) {
+    native.type = "crawl_queue";
+    native.parameters = {
+      path: `${native.parameters.path}-fixture`,
+      crawl_id: "fixture",
+      cache_budget_mb: 64,
+    };
+  }
   pipeline.resources = pipeline.resources.filter(
-    (r) => r.type !== "frontier_store",
+    (r) => r.type !== "frontier_store" && r.type !== "origin_backlog",
   );
   pipeline.workers = pipeline.workers.filter(
-    (w) => !w.type.startsWith("frontier_"),
+    (w) => !w.type.startsWith("frontier_") && w.type !== "origin_backlog",
   );
   pipeline.workers.find((w) => w.name === "starting_urls").outbox = "requests";
   await editor.fill(JSON.stringify(pipeline, null, 2));

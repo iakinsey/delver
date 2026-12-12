@@ -47,11 +47,12 @@ func memoizePurgeMatch(match func(string) bool) func(string) bool {
 
 // PurgeMatching uses seek continuations rather than retaining the frontier.
 func (s *Store) PurgeMatching(ctx context.Context, match func(string) bool) error {
+	s.invalidateSchedulingSpans()
 	match = memoizePurgeMatch(match)
 	if err := s.purgeRepeated(ctx, match); err != nil {
 		return err
 	}
-	for _, prefix := range []string{"u/", "staged/", "revisit/", "e/", "retry/", "trap/", "cool/", "failures/", "reward/", "site_reward/", "budget/site/", "site_pending/"} {
+	for _, prefix := range []string{"u/", "mc/url/", "staged/", "revisit/", "e/", "retry/", "trap/", "cool/", "failures/", "reward/", "site_reward/", "budget/site/", "site_pending/"} {
 		cursor := ""
 		for {
 			if e := ctx.Err(); e != nil {
@@ -74,32 +75,53 @@ func (s *Store) PurgeMatching(ctx context.Context, match func(string) bool) erro
 					last = key
 					count++
 					switch prefix {
-					case "u/":
+					case "u/", "mc/url/":
 						var c Candidate
-						if e := read(tx, key, &c); e != nil {
+						if e := readStored(tx, key, &c); e != nil {
 							return e
+						}
+						if prefix == "u/" {
+							state, e := readOriginCatalogMigration(tx)
+							if e != nil {
+								return e
+							}
+							if state.Primary {
+								var current Candidate
+								if e := s.readCandidate(tx, c.Request.URI, &current); e == nil {
+									c = current
+									// The canonical record is authoritative. Retire this
+									// redundant copy even if an earlier pass already
+									// sanitized its current counterpart; otherwise old
+									// references survive until payload compaction ends.
+									if e := tx.Delete([]byte(key)); e != nil {
+										return e
+									}
+								} else if e != badger.ErrKeyNotFound {
+									return e
+								}
+							}
 						}
 						if !match(c.Request.URI) {
 							if clearProtectedRequestReferences(&c.Request, match) {
 								if c.State == "pending" || c.State == "reserved" {
-									if e := schedule(tx, c, true); e != nil {
+									if e := s.schedule(tx, c, true); e != nil {
 										return e
 									}
 								}
 								c.NormalPinned = true
 								c.Repeated = false
-								if e := write(tx, key, c); e != nil {
+								if e := s.writeCandidate(tx, c); e != nil {
 									return e
 								}
 								if c.State == "pending" || c.State == "reserved" {
-									if e := schedule(tx, c, false); e != nil {
+									if e := s.schedule(tx, c, false); e != nil {
 										return e
 									}
 								}
 							}
 							continue
 						}
-						if e := schedule(tx, c, true); e != nil {
+						if e := s.schedule(tx, c, true); e != nil {
 							return e
 						}
 						if e := tx.Delete([]byte(index(c))); e != nil {
@@ -131,7 +153,7 @@ func (s *Store) PurgeMatching(ctx context.Context, match func(string) bool) erro
 								return e
 							}
 						}
-						if e := tx.Delete([]byte(key)); e != nil {
+						if e := s.deleteCandidate(tx, c.Request.URI); e != nil {
 							return e
 						}
 					case "staged/":
@@ -255,10 +277,15 @@ func (s *Store) PurgeMatching(ctx context.Context, match func(string) bool) erro
 								continue
 							}
 							remaining.URLs = nil
-							clean, e = json.Marshal(remaining)
-							if e != nil {
+							parts := strings.Split(key, "/")
+							if len(parts) > 2 && match(site.HTTPURL(parts[2])) {
+								if e = tx.Delete([]byte(key)); e != nil {
+									return e
+								}
+							} else if e = s.writeTrapFamily(tx, key, remaining); e != nil {
 								return e
 							}
+							continue
 						}
 						parts := strings.Split(key, "/")
 						if len(parts) > 2 && match(site.HTTPURL(parts[2])) {
@@ -314,7 +341,13 @@ func (s *Store) PurgeMatching(ctx context.Context, match func(string) bool) erro
 		return nil
 	})
 	s.mu.Unlock()
-	return e
+	if e != nil {
+		return e
+	}
+	if err := s.purgeOriginCatalog(ctx, match); err != nil {
+		return err
+	}
+	return s.rebuildSchedulingSpans(ctx)
 }
 
 func (s *Store) VerifyNoMatches(ctx context.Context, match func(string) bool) error {

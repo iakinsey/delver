@@ -215,7 +215,11 @@ func TestDiscoveryCleanupFailureAndRestart(t *testing.T) {
 	ctx := context.Background()
 	require.NoError(t, s.StageDiscovery(ctx, "fault", admissionRequests(2, "")))
 	marker := fmt.Sprintf("discovery/%x/%08d", sha256.Sum256([]byte("fault")), 0)
-	// Fail staging cleanup after admission commits, then recover that boundary.
+	// A previous binary may have committed admission before staging cleanup.
+	// Preserve recovery of that existing boundary after the atomic fast path.
+	for _, request := range admissionRequests(2, "") {
+		require.NoError(t, s.Admit(ctx, request))
+	}
 	require.NoError(t, s.db.Update(func(tx *badger.Txn) error { return write(tx, marker, 0) }))
 	_, err := s.DrainDiscovery(ctx, 2)
 	require.Error(t, err)

@@ -74,20 +74,37 @@ func (p *Policy) RecoveryPolicy() RecoveryPolicy {
 
 // DestinationDigest changes with enforced destinations, not cleanup progress,
 // recovery-copy status, or contextual-rule edits.
+type destinationDigestMemo struct {
+	index *policyIndex
+	value string
+}
+
 func (p *Policy) DestinationDigest() string {
 	if p == nil {
 		return ""
+	}
+	// Bind the memo to the published immutable index. A writer may prepare
+	// recovery metadata before publishing enforcement; that intermediate
+	// digest must not be mistaken for the currently published generation.
+	if memo := p.destinationMemo.Load(); memo != nil && memo.index == p.current.Load() {
+		return memo.value
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.destinationDigestLocked()
 }
 func (p *Policy) destinationDigestLocked() string {
+	var digest string
 	if cached := p.recoveryDigest.Load(); cached != nil && cached.(string) != "" {
-		return cached.(string)
+		digest = cached.(string)
+	} else {
+		digest = p.recoveryPolicyLocked().Digest
+		p.recoveryDigest.Store(digest)
 	}
-	digest := p.recoveryPolicyLocked().Digest
-	p.recoveryDigest.Store(digest)
+	index := p.current.Load()
+	if memo := p.destinationMemo.Load(); memo == nil || memo.index != index || memo.value != digest {
+		p.destinationMemo.Store(&destinationDigestMemo{index: index, value: digest})
+	}
 	return digest
 }
 

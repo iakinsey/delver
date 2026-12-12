@@ -2,6 +2,7 @@ package protection
 
 import (
 	"fmt"
+	"github.com/iakinsey/delver/site"
 	"strings"
 )
 
@@ -145,4 +146,25 @@ func (p *Policy) CleanupFailure() error {
 		}
 	}
 	return nil
+}
+
+// PendingPropagationFor keeps raw incoming-link evidence available until its
+// incident's target set is durable. It is used only by destructive report
+// retirement, never by ordinary scheduling or admission.
+func (p *Policy) PendingPropagationFor(host string) bool {
+	if p == nil {
+		return false
+	}
+	key := site.Key(host)
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.storeError != nil {
+		return true
+	}
+	for _, i := range p.state.Incidents {
+		if i.Kind == "restricted" && i.Depth > 0 && i.State != "cancelled" && i.State != "completed" && i.State != "waiting_for_recovery" && i.Progress["targets"] != "captured" && site.Key(i.URL) == key {
+			return true
+		}
+	}
+	return false
 }

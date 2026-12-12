@@ -7,7 +7,6 @@ import (
 	"github.com/dgraph-io/badger/v3"
 	"github.com/iakinsey/delver/types/message"
 	"strings"
-	"time"
 )
 
 type revisitEntry struct {
@@ -27,7 +26,7 @@ func (s *Store) DrainRecrawls(ctx context.Context, limit int) error {
 		request revisitEntry
 	}
 	entries := []due{}
-	err := s.view(func(tx *badger.Txn) error {
+	err := s.boundedReadView(func(tx *badger.Txn) error {
 		var pending int
 		if err := read(tx, "meta/pending", &pending); err != nil && err != badger.ErrKeyNotFound {
 			return err
@@ -51,7 +50,7 @@ func (s *Store) DrainRecrawls(ctx context.Context, limit int) error {
 			if _, err := fmt.Sscanf(key, "revisit/%d/", &deadline); err != nil {
 				return err
 			}
-			if deadline > time.Now().UnixNano() {
+			if deadline > s.clockNow().UnixNano() {
 				break
 			}
 			var r revisitEntry
@@ -79,7 +78,7 @@ func (s *Store) DrainRecrawls(ctx context.Context, limit int) error {
 					return nil
 				}
 				var c Candidate
-				if err := read(tx, "u/"+e.request.URI, &c); err == nil {
+				if err := s.readCandidate(tx, e.request.URI, &c); err == nil {
 					if c.Terminal == 0 {
 						if err := s.mergeRevisitProvenance(tx, &c, e.request); err != nil {
 							return err
@@ -89,7 +88,7 @@ func (s *Store) DrainRecrawls(ctx context.Context, limit int) error {
 						active = true
 						return nil
 					}
-					if err := tx.Delete([]byte("u/" + c.Request.URI)); err != nil {
+					if err := s.deleteCandidate(tx, c.Request.URI); err != nil {
 						return err
 					}
 					for _, pair := range []struct {
@@ -124,7 +123,7 @@ func (s *Store) DrainRecrawls(ctx context.Context, limit int) error {
 			s.mu.Lock()
 			err := s.update(func(tx *badger.Txn) error {
 				var c Candidate
-				if err := read(tx, "u/"+r.URI, &c); err == badger.ErrKeyNotFound {
+				if err := s.readCandidate(tx, r.URI, &c); err == badger.ErrKeyNotFound {
 					return nil
 				} else if err != nil {
 					return err
@@ -175,12 +174,12 @@ func (s *Store) mergeRevisitProvenance(tx *badger.Txn, c *Candidate, entry revis
 	}
 	c.Repeated = repeated
 	if c.Repeated != old.Repeated && (c.State == "pending" || c.State == "reserved") {
-		if err := schedule(tx, old, true); err != nil {
+		if err := s.schedule(tx, old, true); err != nil {
 			return err
 		}
-		if err := schedule(tx, *c, false); err != nil {
+		if err := s.schedule(tx, *c, false); err != nil {
 			return err
 		}
 	}
-	return write(tx, "u/"+c.Request.URI, *c)
+	return s.writeCandidate(tx, *c)
 }

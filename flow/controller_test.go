@@ -267,3 +267,41 @@ func TestDispatchReportsEligibilityAndPolicySkips(t *testing.T) {
 	require.Zero(t, s.Totals.Attempts)
 	require.EqualValues(t, 1, s.Counters["policy_skips"])
 }
+
+func TestPublisherTimingIncludesPhasesP99AndLifetimeThresholdCounts(t *testing.T) {
+	c := controller(t, "", testPolicy())
+	for _, name := range []string{"publisher_selection", "publisher_capacity", "publisher_maintenance", "publisher_maintenance_cycle", "publisher_maintenance_cycle_work", "publisher_scan_reserved", "publisher_scan_retries", "publisher_scan_normal", "publisher_scan_repeated", "publisher_discovery_read", "publisher_discovery_admit", "publisher_discovery_ack", "publisher_maintenance_routing", "publisher_maintenance_projection", "publisher_maintenance_parked", "publisher_maintenance_retries", "publisher_maintenance_recrawls", "publisher_maintenance_discovery"} {
+		c.Measure(name, time.Millisecond)
+		c.Measure(name, 101*time.Millisecond)
+		snapshot := c.Snapshot()
+		require.Equal(t, float64(101), snapshot.Latencies[name].P99)
+		require.EqualValues(t, 2, snapshot.Counters["timing_"+name+"_count"])
+		require.EqualValues(t, 1, snapshot.Counters["timing_"+name+"_over_100ms"])
+		require.EqualValues(t, 1, snapshot.Counters["timing_"+name+"_over_10ms"])
+	}
+	c.Measure("unbounded_custom_metric", time.Second)
+	_, exists := c.Snapshot().Latencies["unbounded_custom_metric"]
+	require.False(t, exists)
+}
+
+func TestLatencySessionMaximumOutlivesTheSampleWindow(t *testing.T) {
+	p := Default()
+	p.MetricsSamples = 16
+	c, err := New(context.Background(), t.Name(), p, nil)
+	require.NoError(t, err)
+	defer c.Close()
+	c.Measure("publisher_selection", time.Second)
+	for n := 0; n < 32; n++ {
+		c.Measure("publisher_selection", time.Millisecond)
+	}
+	h := c.Snapshot().Latencies["publisher_selection"]
+	require.EqualValues(t, 33, h.Count)
+	require.Equal(t, 1.0, h.Maximum)
+	require.Equal(t, 1000.0, h.SessionMaximum)
+	// The persisted all-history maximum and current-session maximum are distinct.
+	c.mu.Lock()
+	c.counters["timing_publisher_selection_max_ns"] = int64(2 * time.Second)
+	c.mu.Unlock()
+	c.Measure("publisher_selection", 2*time.Millisecond)
+	require.Equal(t, 1000.0, c.Snapshot().Latencies["publisher_selection"].SessionMaximum)
+}

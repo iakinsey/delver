@@ -403,3 +403,67 @@ func TestHostDeferredWindowDoesNotInventRunnableCandidates(t *testing.T) {
 	require.Zero(t, counts["reserved"])
 	require.Zero(t, w.step)
 }
+
+func TestPublicationShareDoesNotFollowSkewedPhysicalLookahead(t *testing.T) {
+	for _, strategy := range []string{"breadth_first", "depth_first", "host_diverse", "adaptive"} {
+		t.Run(strategy, func(t *testing.T) {
+			storage := &orderedBatchStore{rejected: map[string]bool{}}
+			w, err := New(Params{Store: storage, Output: acceptingBatchQueue{}, Strategy: strategy, BatchSize: 128, LowWater: 128, Window: 1024}, "publisher")
+			require.NoError(t, err)
+			rows := []frontier.Candidate{}
+			repeatedURIs := map[string]bool{}
+			for i := 0; i < 1000; i++ {
+				host := fmt.Sprintf("skew-%04d.test", i)
+				uri := "http://" + host + "/"
+				repeated := i >= 200
+				rows = append(rows, frontier.Candidate{Request: message.FetcherRequest{URI: uri, Host: host}, Sequence: int64(i + 1), Repeated: repeated})
+				repeatedURIs[uri] = repeated
+			}
+			result, err := w.publishBatches(context.Background(), storage, acceptingBatchQueue{}, rows, 100, nil)
+			require.NoError(t, err)
+			require.Equal(t, 100, result.published)
+			repeated := 0
+			for _, uri := range storage.published {
+				if repeatedURIs[uri] {
+					repeated++
+				}
+			}
+			require.Equal(t, 10, repeated, "physical lookahead composition replaced configured publication share")
+		})
+	}
+}
+
+type staleHintBatchStore struct{ orderedBatchStore }
+
+func (s *staleHintBatchStore) ReserveBatch(_ context.Context, rows []frontier.Candidate) ([]frontier.Candidate, error) {
+	for i, row := range rows {
+		if row.Request.URI == "https://a.test/finished" {
+			return rows[:i], frontier.ErrStaleCandidate
+		}
+	}
+	return rows, nil
+}
+func TestPublicationContinuesAfterCompletedSelectionHint(t *testing.T) {
+	for _, strategy := range []string{"breadth_first", "depth_first", "host_diverse", "adaptive"} {
+		t.Run(strategy, func(t *testing.T) {
+			ctx := context.Background()
+			controller, err := flow.New(ctx, t.Name(), flow.Default(), nil)
+			require.NoError(t, err)
+			defer controller.Close()
+			storage := &staleHintBatchStore{}
+			output := acceptingBatchQueue{}
+			w, err := New(Params{Store: storage, Output: output, Flow: controller, Strategy: strategy, BatchSize: 2, LowWater: 4, Window: 4}, "publisher")
+			require.NoError(t, err)
+			rows := []frontier.Candidate{
+				{Sequence: 1, State: "pending", Request: message.FetcherRequest{URI: "https://a.test/finished", Host: "a.test"}},
+				{Sequence: 2, State: "pending", Request: message.FetcherRequest{URI: "https://b.test/ready", Host: "b.test"}},
+			}
+			result, err := w.publishBatches(ctx, storage, output, rows, 2, nil)
+			require.NoError(t, err)
+			require.Equal(t, 1, result.published)
+			require.Equal(t, 1, result.rejected)
+			require.Equal(t, []string{"https://b.test/ready"}, storage.published)
+			require.EqualValues(t, 1, controller.Snapshot().Counters["selection_stale"])
+		})
+	}
+}

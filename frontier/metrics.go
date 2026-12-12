@@ -29,6 +29,9 @@ func (s *Store) update(fn func(*badger.Txn) error) error {
 	start := time.Now()
 	err := s.db.Update(fn)
 	s.measure(start, err)
+	if err == nil {
+		s.refreshOriginReadView()
+	}
 	return err
 }
 func (s *Store) view(fn func(*badger.Txn) error) error {
@@ -36,4 +39,22 @@ func (s *Store) view(fn func(*badger.Txn) error) error {
 	err := s.db.View(fn)
 	s.measure(start, err)
 	return err
+}
+
+func (s *Store) publisherScanTimings(timings [4]time.Duration) {
+	if v := s.controller.Load(); v != nil {
+		c := v.(*flow.Controller)
+		names := [4]string{"publisher_scan_reserved", "publisher_scan_retries", "publisher_scan_normal", "publisher_scan_repeated"}
+		for n, d := range timings {
+			if d > 0 {
+				c.Measure(names[n], d)
+			}
+		}
+	}
+}
+
+func (s *Store) publisherDuration(name string, d time.Duration) {
+	if v := s.controller.Load(); v != nil {
+		v.(*flow.Controller).Measure(name, d)
+	}
 }

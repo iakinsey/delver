@@ -41,7 +41,8 @@ def observation():
 rows=[]
 for repeat,variant in [(-2,'baseline')]+[(i,v) for i in range(5) for v in (['baseline','candidate'] if i%2==0 else ['candidate','baseline'])]+[(-1,'baseline')]:
  before=observation();started=time.monotonic();usage_before=resource.getrusage(resource.RUSAGE_CHILDREN)
- args=['nice','-n','10','taskset','-c',str(c['cpu']),str(root/variant),'-test.run','^$','-test.bench',c['benchmark'],'-test.benchtime',c['benchtime'],'-test.benchmem']
+ selected_benchmark=c.get(variant+'_benchmark') or c['benchmark']
+ args=['nice','-n','10','taskset','-c',str(c['cpu']),str(root/variant),'-test.run','^$','-test.bench',selected_benchmark,'-test.benchtime',c['benchtime'],'-test.benchmem']
  label=f'{variant}-{repeat+1}';log_path=root/(label+'.log');log=log_path.open('w')
  process=subprocess.Popen(args,env=env,stdout=log,stderr=subprocess.STDOUT,text=True)
  peak_rss=peak_fds=write_bytes=0
@@ -83,6 +84,9 @@ for repeat,variant in [(-2,'baseline')]+[(i,v) for i in range(5) for v in (['bas
   if c['procs']>1 and name.endswith(suffix):name=name[:-len(suffix)]
   measurements.append({'case':name,'iterations':int(fields[1]),**metrics});pending_case=None
  if not measurements:raise RuntimeError('no benchmark cases executed')
+ if c.get('case_name'):
+  if len(measurements)!=1:raise RuntimeError('case-name requires exactly one benchmark result per run')
+  measurements[0]['source_case']=measurements[0]['case'];measurements[0]['case']=c['case_name']
  row={'repeat':repeat,'variant':variant,'before':before,'after':observation(),'measurements':measurements,'host_samples':host_samples,'including_setup':{'cpu_seconds':usage_after.ru_utime+usage_after.ru_stime-usage_before.ru_utime-usage_before.ru_stime,'peak_rss_kib':peak_rss,'rss_at_peak_kib':rss_at_peak,'major_faults':usage_after.ru_majflt-usage_before.ru_majflt,'minor_faults':usage_after.ru_minflt-usage_before.ru_minflt,'pid':process.pid,'peak_fds':peak_fds,'write_bytes':write_bytes}}
  rows.append(row);(root/'raw.json').write_text(json.dumps(rows,indent=2));print(json.dumps({'repeat':repeat,'variant':variant,'cases':len(measurements)}),flush=True)
 names={m['case'] for r in rows for m in r['measurements']};summary=[]
@@ -90,7 +94,7 @@ for name in sorted(names):
  variants={}
  for variant in ['baseline','candidate']:
   samples=[m for r in rows if r['variant']==variant and r['repeat']>=0 for m in r['measurements'] if m['case']==name];assert len(samples)==5,name
-  variants[variant]={'median':{k:statistics.median(m[k] for m in samples) for k in samples[0] if k not in ['case','iterations']},'cv':statistics.stdev(m[c['metric']] for m in samples)/statistics.mean(m[c['metric']] for m in samples)}
+  variants[variant]={'median':{k:statistics.median(m[k] for m in samples) for k in samples[0] if k not in ['case','source_case','iterations']},'cv':statistics.stdev(m[c['metric']] for m in samples)/statistics.mean(m[c['metric']] for m in samples)}
  control=[m[c['metric']] for r in rows if r['repeat']<0 for m in r['measurements'] if m['case']==name];assert len(control)==2
  pairs=[(next(m[c['metric']] for r in rows if r['repeat']==i and r['variant']=='baseline' for m in r['measurements'] if m['case']==name),next(m[c['metric']] for r in rows if r['repeat']==i and r['variant']=='candidate' for m in r['measurements'] if m['case']==name))for i in range(5)]
  direction=sum((candidate>baseline if c['larger_is_better'] else candidate<baseline)for baseline,candidate in pairs)
@@ -106,6 +110,9 @@ def main():
     p.add_argument('--baseline', type=pathlib.Path, required=True)
     p.add_argument('--candidate', type=pathlib.Path, required=True)
     p.add_argument('--benchmark', required=True)
+    p.add_argument('--baseline-benchmark', help='optional baseline-only benchmark expression')
+    p.add_argument('--candidate-benchmark', help='optional candidate-only benchmark expression')
+    p.add_argument('--case-name', help='common comparison name; requires one result per run')
     p.add_argument('--benchtime', default='50x')
     p.add_argument('--metric', default='ns/op', help='metric used for drift, variation and pair comparisons')
     p.add_argument('--larger-is-better', action='store_true')
@@ -121,7 +128,7 @@ def main():
     pathlib.Path(root).mkdir(parents=True,mode=0o700)
     for variant in ['baseline','candidate']:
         shutil.copy2(getattr(a,variant).resolve(strict=True),pathlib.Path(root)/variant)
-    config = {'storage_root':str(a.storage_root.resolve()/token) if a.storage_root else None,'root':root,'benchmark':a.benchmark,'benchtime':a.benchtime,'cpu':a.cpu,'procs':a.procs,'timeout':a.timeout,'metric':a.metric,'larger_is_better':a.larger_is_better}
+    config = {'storage_root':str(a.storage_root.resolve()/token) if a.storage_root else None,'root':root,'benchmark':a.benchmark,'baseline_benchmark':a.baseline_benchmark,'candidate_benchmark':a.candidate_benchmark,'case_name':a.case_name,'benchtime':a.benchtime,'cpu':a.cpu,'procs':a.procs,'timeout':a.timeout,'metric':a.metric,'larger_is_better':a.larger_is_better}
     (a.output/'configuration.json').write_text(json.dumps(config,indent=2))
     code = MEASURE.replace('CONFIG',repr(json.dumps(config)),1)
     result = subprocess.run([sys.executable,'-'],input=code,text=True)

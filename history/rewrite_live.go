@@ -12,6 +12,11 @@ import (
 	"time"
 )
 
+// The active source remains authoritative and each append still Syncs there.
+// Bound temporary-copy writeback at the established cadence; the complete
+// copy is synced outside the append lock and again before its atomic publish.
+const plainRewriteSyncBytes = 1 << 20
+
 // RewriteLive sanitizes a stable prefix while the existing active file continues
 // accepting appends. Only a record-aligned tail and the durable swap hold the
 // path lock. Compression rotation is deferred, not disabled, during the pass.
@@ -91,13 +96,11 @@ func RewriteLive(ctx context.Context, path string, transform func([]byte) ([]byt
 			}
 		}
 	}()
-	if current == nil {
-		plain, err = os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".history-rewrite-")
-		if err != nil {
-			return err
-		}
-		created = append(created, plain.Name())
-	}
+	// A protection incident may never have reached the history sink. Do not
+	// allocate or synchronize a full plain-file copy for an unchanged scan.
+	writing := current != nil
+	reserve := rewriteReserve(reader.size)
+	var bytesSinceSpaceCheck int64
 	closeSegment := func() error {
 		if compressed == nil {
 			return nil
@@ -119,12 +122,22 @@ func RewriteLive(ctx context.Context, path string, transform func([]byte) ([]byt
 		return nil
 	}
 	write := func(raw []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if len(raw) == 0 {
 			return nil
 		}
 		if raw[len(raw)-1] != '\n' {
 			return fmt.Errorf("history rewrite output is not record aligned")
 		}
+		if bytesSinceSpaceCheck == 0 || bytesSinceSpaceCheck >= 1<<20 || len(raw) >= 1<<20 {
+			if err := checkRewriteWorkspace(path, reserve+uint64(len(raw))); err != nil {
+				return err
+			}
+			bytesSinceSpaceCheck = 0
+		}
+		bytesSinceSpaceCheck += int64(len(raw))
 		if plain != nil {
 			_, e := plain.Write(raw)
 			return e
@@ -153,6 +166,58 @@ func RewriteLive(ctx context.Context, path string, transform func([]byte) ([]byt
 	}
 	var records, readBytes, syncedBytes int64
 	changed := false
+	startPlain := func(prefix int64) error {
+		if err := checkRewriteWorkspace(path, uint64(reader.size)+reserve); err != nil {
+			return err
+		}
+		var err error
+		plain, err = os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".history-rewrite-")
+		if err != nil {
+			return err
+		}
+		created = append(created, plain.Name())
+		writing = true
+		// A first change can occur in a newly appended tail. Copying its large
+		// unchanged prefix must still happen outside the append lock. The outer
+		// loop then revalidates the source and includes any additional appends.
+		if locked && prefix > 64<<10 {
+			mu.Unlock()
+			locked = false
+		}
+		b := bufio.NewReaderSize(io.NewSectionReader(reader.active, 0, prefix), 64<<10)
+		var copied, copiedRecords, sinceSync int64
+		for copied < prefix {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			line, err := ReadLine(b)
+			if err != nil && err != io.EOF {
+				return err
+			}
+			if len(line) == 0 {
+				return io.ErrUnexpectedEOF
+			}
+			copied += int64(len(line))
+			if len(bytes.TrimSpace(line)) > 0 {
+				if err := write(line); err != nil {
+					return err
+				}
+				sinceSync += int64(len(line))
+			}
+			copiedRecords++
+			if !locked && sinceSync >= plainRewriteSyncBytes {
+				if err := plain.Sync(); err != nil {
+					return err
+				}
+				sinceSync = 0
+			}
+			if !locked && progress != nil && copiedRecords%128 == 0 {
+				progress(records) // Heartbeat only; do not count the prefix twice.
+			}
+		}
+		syncedBytes = prefix
+		return nil
+	}
 	copyPrefix := func(limit int64) error {
 		reader.size = limit
 		b := bufio.NewReaderSize(reader, 64<<10)
@@ -180,13 +245,20 @@ func RewriteLive(ctx context.Context, path string, transform func([]byte) ([]byt
 					return e
 				}
 				changed = changed || diff
-				if e = write(clean); e != nil {
-					return e
+				if !writing && (diff || !bytes.Equal(line, clean)) {
+					if e = startPlain(readBytes - int64(len(line))); e != nil {
+						return e
+					}
+				}
+				if writing {
+					if e = write(clean); e != nil {
+						return e
+					}
 				}
 			}
 			records++
 			totalBytes += int64(len(line))
-			if !locked && plain != nil && totalBytes-syncedBytes >= 1<<20 {
+			if !locked && plain != nil && totalBytes-syncedBytes >= plainRewriteSyncBytes {
 				if e := plain.Sync(); e != nil {
 					return e
 				}
@@ -238,6 +310,11 @@ func RewriteLive(ctx context.Context, path string, transform func([]byte) ([]byt
 		}
 		if err = copyPrefix(limit); err != nil {
 			return err
+		}
+		if !locked {
+			// Lazy prefix copying released the append lock. Recheck the tail
+			// before committing, rather than dropping concurrent appends.
+			continue
 		}
 		if err = ctx.Err(); err != nil {
 			return err

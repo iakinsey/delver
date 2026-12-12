@@ -197,7 +197,7 @@ export function ExpertQueueCacheSettings({
   let resources;
   try {
     resources = (JSON.parse(pipeline).resources || []).filter(
-      (r) => r.type === "crawl_queue",
+      (r) => r.type === "crawl_queue" || r.type === "origin_frontier",
     );
   } catch {
     return null;

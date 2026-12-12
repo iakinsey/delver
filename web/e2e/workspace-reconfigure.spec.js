@@ -114,9 +114,13 @@ for (const state of ["paused", "stopped"])
           run.elapsed_ns,
         );
         expect(current.runs[0].definition.concurrency).toBe(4);
+        // Pending plus finished work is conserved across the edit. This
+        // assertion uses scheduling state rather than a legacy sequence key.
+        const accounted = (frontier) =>
+          frontier.pending_and_active + frontier.terminal_outcomes;
         expect(
-          current.runtime.runtime.frontier.admitted,
-        ).toBeGreaterThanOrEqual(checkpoint.frontier.admitted);
+          accounted(current.runtime.runtime.frontier),
+        ).toBeGreaterThanOrEqual(accounted(checkpoint.frontier));
         expect(
           current.runtime.runtime.fetch.totals.successes,
         ).toBeGreaterThanOrEqual(checkpoint.fetch.totals.successes);

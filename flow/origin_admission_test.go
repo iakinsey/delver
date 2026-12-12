@@ -5,6 +5,31 @@ import (
 	"testing"
 )
 
+func TestOriginCapacityHonorsLocalSharedHardAndLoweredLimits(t *testing.T) {
+	b := NewBroker(ExecutionLimits{Concurrency: 8, HostConcurrency: 2})
+	a := controller(t, "capacity-a", testPolicy(), b).OriginAccount("queue", 3)
+	c := controller(t, "capacity-b", testPolicy(), b).OriginAccount("queue", 1)
+	defer a.Close()
+	defer c.Close()
+	a.SetHardLimit(2)
+	require.Equal(t, 2, a.PublicationCapacity("http://a.test"))
+	a.Observe("one", "http://a.test", "pending")
+	require.Equal(t, 1, a.PublicationCapacity("http://a.test"))
+	c.Observe("other", "http://a.test", "pending")
+	require.Zero(t, a.PublicationCapacity("http://a.test"))
+	require.NoError(t, b.SetLimits(ExecutionLimits{Concurrency: 8, HostConcurrency: 1}))
+	c.Observe("other", "", "completed")
+	require.Zero(t, a.PublicationCapacity("http://a.test"))
+	require.Equal(t, 1, a.PublicationCapacity("http://b.test"))
+	a.Observe("two", "http://b.test", "pending")
+	require.Zero(t, a.PublicationCapacity("http://c.test"))
+	require.True(t, a.PublicationReady("one", "http://a.test"), "existing durable replay is distinct from new-work capacity")
+	a.Observe("one", "", "completed")
+	require.Equal(t, 1, a.PublicationCapacity("http://c.test"))
+	a.SetPaused(true)
+	require.Zero(t, a.PublicationCapacity("http://c.test"))
+}
+
 func TestOriginAdmissionNotifiesOtherCrawlsAfterDurableRelease(t *testing.T) {
 	b := NewBroker(ExecutionLimits{Concurrency: 8, HostConcurrency: 2})
 	a := controller(t, "wake-a", testPolicy(), b).OriginAccount("queue", 16)

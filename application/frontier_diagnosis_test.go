@@ -72,7 +72,7 @@ func (m *diagnosisTimes) snapshot() map[string]interface{} {
 		}
 		out[name] = map[string]interface{}{"calls": len(v), "errors_including_shutdown_cancellation": m.errors[name], "inclusive_wall_ms": total,
 			"mean_ms": total / float64(len(v)), "p50_ms": v[(len(v)-1)/2],
-			"p95_ms": v[(len(v)-1)*95/100], "max_ms": v[len(v)-1]}
+			"p95_ms": v[(len(v)-1)*95/100], "p99_ms": v[(len(v)*99+99)/100-1], "max_ms": v[len(v)-1]}
 	}
 	return out
 }

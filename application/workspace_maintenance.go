@@ -11,40 +11,57 @@ import (
 )
 
 type MaintenanceProgress struct {
-	RecordParityComplete   bool   `json:"record_parity_complete"`
-	DestinationsTotal      int64  `json:"destinations_total"`
-	DestinationsComplete   int64  `json:"destinations_complete"`
-	ConfigurationSHA256    string `json:"configuration_sha256,omitempty"`
-	ShadowRecords          int64  `json:"shadow_records"`
-	ShadowComplete         bool   `json:"shadow_complete"`
-	BaselineAnalysisSHA256 string `json:"baseline_analysis_sha256,omitempty"`
-	EvidenceAnalysisSHA256 string `json:"evidence_analysis_sha256,omitempty"`
-	TextOutputs            int64  `json:"text_outputs"`
-	NgramOutputs           int64  `json:"ngram_outputs"`
-	Evaluable              int64  `json:"evaluable"`
-	SourceIndex            int    `json:"source_index"`
-	Sources                int    `json:"sources"`
-	SourceSet              string `json:"source_set,omitempty"`
-	RulesDigest            string `json:"rules_digest,omitempty"`
-	ReadComplete           bool   `json:"read_complete"`
-	LogicalSHA256          string `json:"logical_sha256,omitempty"`
-	Kind                   string `json:"kind"`
-	JobID                  string `json:"job_id"`
-	RunID                  string `json:"run_id"`
-	PolicyRevision         uint64 `json:"policy_revision"`
-	Phase                  string `json:"phase"`
-	File                   string `json:"file"`
-	Offset                 int64  `json:"offset"`
-	Limit                  int64  `json:"limit"`
-	Records                int64  `json:"records"`
-	Blocked                int64  `json:"blocked"`
-	Reviews                int64  `json:"reviews"`
-	Oversized              int64  `json:"oversized"`
-	Unavailable            int64  `json:"unavailable"`
-	Candidates             int    `json:"candidates"`
-	GraphRevision          int64  `json:"graph_revision"`
-	Partial                bool   `json:"partial"`
-	Complete               bool   `json:"complete"`
+	OriginRestore           *OriginRestoreProgress `json:"origin_restore,omitempty"`
+	DetectorCursor          string                 `json:"detector_cursor,omitempty"`
+	DetectorsComplete       bool                   `json:"detectors_complete,omitempty"`
+	DetectorRecords         int64                  `json:"detector_records,omitempty"`
+	DetectorInvalidated     int64                  `json:"detector_invalidated,omitempty"`
+	ClassificationCursor    int64                  `json:"classification_cursor,omitempty"`
+	ClassificationsComplete bool                   `json:"classifications_complete,omitempty"`
+	ClassificationRecords   int64                  `json:"classification_records,omitempty"`
+	ClassificationChanges   int64                  `json:"classification_changes,omitempty"`
+	RevisitCursor           string                 `json:"revisit_cursor,omitempty"`
+	RevisitsComplete        bool                   `json:"revisits_complete,omitempty"`
+	RevisitRecords          int64                  `json:"revisit_records,omitempty"`
+	OriginMigrationVersion  int                    `json:"origin_migration_version,omitempty"`
+	DeliveriesPrepared      bool                   `json:"deliveries_prepared,omitempty"`
+	TrapCursor              string                 `json:"trap_cursor,omitempty"`
+	TrapsComplete           bool                   `json:"traps_complete,omitempty"`
+	ReportsPrepared         bool                   `json:"reports_prepared,omitempty"`
+	RecordParityComplete    bool                   `json:"record_parity_complete"`
+	DestinationsTotal       int64                  `json:"destinations_total"`
+	DestinationsComplete    int64                  `json:"destinations_complete"`
+	ConfigurationSHA256     string                 `json:"configuration_sha256,omitempty"`
+	ShadowRecords           int64                  `json:"shadow_records"`
+	ShadowComplete          bool                   `json:"shadow_complete"`
+	BaselineAnalysisSHA256  string                 `json:"baseline_analysis_sha256,omitempty"`
+	EvidenceAnalysisSHA256  string                 `json:"evidence_analysis_sha256,omitempty"`
+	TextOutputs             int64                  `json:"text_outputs"`
+	NgramOutputs            int64                  `json:"ngram_outputs"`
+	Evaluable               int64                  `json:"evaluable"`
+	SourceIndex             int                    `json:"source_index"`
+	Sources                 int                    `json:"sources"`
+	SourceSet               string                 `json:"source_set,omitempty"`
+	RulesDigest             string                 `json:"rules_digest,omitempty"`
+	ReadComplete            bool                   `json:"read_complete"`
+	LogicalSHA256           string                 `json:"logical_sha256,omitempty"`
+	Kind                    string                 `json:"kind"`
+	JobID                   string                 `json:"job_id"`
+	RunID                   string                 `json:"run_id"`
+	PolicyRevision          uint64                 `json:"policy_revision"`
+	Phase                   string                 `json:"phase"`
+	File                    string                 `json:"file"`
+	Offset                  int64                  `json:"offset"`
+	Limit                   int64                  `json:"limit"`
+	Records                 int64                  `json:"records"`
+	Blocked                 int64                  `json:"blocked"`
+	Reviews                 int64                  `json:"reviews"`
+	Oversized               int64                  `json:"oversized"`
+	Unavailable             int64                  `json:"unavailable"`
+	Candidates              int                    `json:"candidates"`
+	GraphRevision           int64                  `json:"graph_revision"`
+	Partial                 bool                   `json:"partial"`
+	Complete                bool                   `json:"complete"`
 }
 type maintenanceRequest struct {
 	Confirm           bool            `json:"confirm"`
@@ -116,7 +133,7 @@ func (w *Workspace) handleMaintenance(ctx context.Context, r *CrawlRecord, slot 
 	return w.acceptWorkflow(r, slot, action, req.Revision, req.ID, Operation{Input: body})
 }
 func isMaintenance(action string) bool {
-	return action == "text_remove" || action == "text_prepare" || action == "protection_reassess" || action == "history_convert" || action == "storage_reclaim" || action == "storage_audit"
+	return action == "frontier_migrate" || action == "origin_migrate" || action == "origin_restore" || action == "text_remove" || action == "text_prepare" || action == "protection_reassess" || action == "history_convert" || action == "storage_reclaim" || action == "storage_audit"
 }
 func (w *Workspace) maintenanceContext(r *CrawlRecord, op *Operation) (context.Context, func(), error) {
 	ctx, cancel := context.WithCancel(w.ctx)
@@ -220,10 +237,7 @@ func (w *Workspace) executeHistoryConvert(r *CrawlRecord, slot *crawlSlot, op *O
 		c.mu.Unlock()
 		if prepared != nil {
 			converted := 0
-			for _, definition := range prepared.app.Workers {
-				if definition.Type != "jsonl_sink" {
-					continue
-				}
+			for _, definition := range historyOutputWorkers(prepared.app) {
 				manager := prepared.workers[definition.Name]
 				converter, ok := manager.(interface {
 					ConvertHistory(context.Context, history.Options, func(int64)) error

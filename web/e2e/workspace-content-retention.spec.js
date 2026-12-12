@@ -115,7 +115,9 @@ for (const layout of ["desktop", "mobile"])
       const editor = page.getByLabel("Worker pipeline JSON", { exact: true });
       const pipeline = JSON.parse(await editor.inputValue());
       pipeline.workers
-        .find((w) => w.type === "composite_extractor")
+        .find((w) =>
+          ["composite_extractor", "frontier_next_processor"].includes(w.type),
+        )
         .parameters.enabled.push("ngram");
       await editor.fill(JSON.stringify(pipeline));
       await page
@@ -135,10 +137,10 @@ for (const layout of ["desktop", "mobile"])
       const before = await readFile(path, "utf8");
       const records = before.trim().split("\n").map(JSON.parse);
       expect(
-        records.some((r) => Object.hasOwn(r.message.features, "text")),
+        records.some((r) => Object.hasOwn((r.message || r).features, "text")),
       ).toBe(true);
       expect(
-        records.some((r) => Object.hasOwn(r.message.features, "ngram")),
+        records.some((r) => Object.hasOwn((r.message || r).features, "ngram")),
       ).toBe(true);
       await page.getByRole("button", { name: "Edit", exact: true }).click();
       const retention = page.getByLabel("Retain text content and n-grams", {

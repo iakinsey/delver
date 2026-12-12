@@ -30,13 +30,7 @@ func bitClear(bits *[2]uint64, n int)   { bits[n/64] &^= uint64(1) << uint(n%64)
 func bitHas(bits [2]uint64, n int) bool { return bits[n/64]&(uint64(1)<<uint(n%64)) != 0 }
 func bitAny(bits [2]uint64) bool        { return bits[0] != 0 || bits[1] != 0 }
 func (s *Store) initializeRepeated() error {
-	settings := s.repeatedSettings()
-	settings.Mode = ""
-	settings.AdmissionShare = 0
-	s.repeatedEpoch = repeatedDigest(struct {
-		Version  int
-		Settings repetition.Settings
-	}{repetition.ProfileVersion, settings})
+	s.repeatedEpoch = repeatedSettingsEpoch(s.repeatedSettings())
 	var state RepeatedRouting
 	if err := s.db.View(func(tx *badger.Txn) error { return repeatedRead(tx, "repeated/routing", &state) }); err != nil {
 		return err
@@ -127,8 +121,12 @@ func (s *Store) writeChunkRouting(tx *badger.Txn, marker string, c repeatedChunk
 			if e := tx.Set([]byte(key), nil); e != nil {
 				return e
 			}
-		} else if e := tx.Delete([]byte(key)); e != nil {
-			return e
+		} else if _, err := tx.Get([]byte(key)); err == nil {
+			if err := tx.Delete([]byte(key)); err != nil {
+				return err
+			}
+		} else if err != badger.ErrKeyNotFound {
+			return err
 		}
 	}
 	key := "repeated/chunk/" + suffix
@@ -213,6 +211,14 @@ func (s *Store) MaintainRepeatedRouting(ctx context.Context, limit int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Completed routing needs no writer ownership or synchronous transaction.
+	var pending RepeatedRouting
+	if err := s.boundedReadView(func(tx *badger.Txn) error { return read(tx, "repeated/routing", &pending) }); err != nil {
+		return err
+	}
+	if pending.Phase == "" {
+		return nil
+	}
 	limit = min(128, max(1, limit))
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -226,43 +232,63 @@ func (s *Store) MaintainRepeatedRouting(ctx context.Context, limit int) error {
 			return nil
 		}
 		prefix := "discovery/"
-		budget := min(24, limit)
+		budget := 1
 		if state.Phase == "pending" {
 			prefix = "p/"
 			if s.repeatedSettings().Mode == "off" {
-				prefix = "u/"
+				var e error
+				prefix, e = primaryPrefix(tx)
+				if e != nil {
+					return e
+				}
 			}
 			budget = limit
 		}
 		opts := badger.DefaultIteratorOptions
 		opts.PrefetchValues = false
+		opts.AllVersions = true
+		opts.Prefix = []byte(prefix)
 		it := tx.NewIterator(opts)
 		defer it.Close()
 		start := prefix
-		if state.Cursor != "" {
-			start = state.Cursor + "\x00"
+		cursor, e := primarySeek(prefix, state.Cursor)
+		if e != nil {
+			return e
+		}
+		if cursor != "" {
+			start = cursor + "\x00"
 		}
 		n := 0
-		for it.Seek([]byte(start)); it.ValidForPrefix([]byte(prefix)) && n < budget; it.Next() {
+		for it.Seek([]byte(start)); it.ValidForPrefix([]byte(prefix)) && n < budget; nextPhysicalKey(it, string(it.Item().Key())) {
 			if e := ctx.Err(); e != nil {
 				return e
 			}
 			key := string(it.Item().Key())
-			state.Cursor = key
+			state.Cursor = primaryCursor(prefix, key)
 			n++
+			if it.Item().IsDeletedOrExpired() {
+				continue
+			}
 			if state.Phase == "chunks" {
 				if e := s.routeRepeatedChunk(tx, key, cache); e != nil {
 					return e
 				}
 			} else {
 				uri := strings.TrimPrefix(key, "u/")
+				if prefix == "mc/url/" {
+					var current Candidate
+					if e := read(tx, key, &current); e != nil {
+						return e
+					}
+					uri = current.Request.URI
+				}
 				if prefix == "p/" {
 					if e := read(tx, key, &uri); e != nil {
 						return e
 					}
 				}
 				var c Candidate
-				if e := read(tx, "u/"+uri, &c); e == badger.ErrKeyNotFound {
+				if e := s.readCandidate(tx, uri, &c); e == badger.ErrKeyNotFound {
 					continue
 				} else if e != nil {
 					return e
@@ -276,15 +302,15 @@ func (s *Store) MaintainRepeatedRouting(ctx context.Context, limit int) error {
 					return e
 				}
 				if c.Repeated != repeated || pinSeed {
-					if e := schedule(tx, c, true); e != nil {
+					if e := s.schedule(tx, c, true); e != nil {
 						return e
 					}
 					c.Repeated = repeated
-					if e := write(tx, "u/"+uri, c); e != nil {
+					if e := s.writeCandidate(tx, c); e != nil {
 						return e
 					}
 					if c.State == "pending" || c.State == "reserved" {
-						if e := schedule(tx, c, false); e != nil {
+						if e := s.schedule(tx, c, false); e != nil {
 							return e
 						}
 					}
@@ -335,6 +361,7 @@ func (s *Store) repeatedDiscoveryWindow(tx *badger.Txn, limit int) ([]discoveryE
 		}
 		opts := badger.DefaultIteratorOptions
 		opts.PrefetchValues = false
+		opts.AllVersions = true
 		opts.Prefix = []byte(prefix)
 		r := &repeatedDiscoveryReader{tx: tx, it: tx.NewIterator(opts), prefix: prefix, class: class, limit: limit, cursorKey: cursor, cursorBit: -1}
 		defer r.it.Close()
@@ -400,6 +427,7 @@ type repeatedDiscoveryReader struct {
 }
 
 func (r *repeatedDiscoveryReader) next() (discoveryEntry, bool, error) {
+	lastDeleted := ""
 	for !r.exhausted {
 		if r.loaded {
 			for r.bit < 128 {
@@ -417,7 +445,7 @@ func (r *repeatedDiscoveryReader) next() (discoveryEntry, bool, error) {
 				}
 				return entry, true, nil
 			}
-			r.it.Next()
+			nextPhysicalKey(r.it, r.key)
 			r.loaded = false
 		}
 		if r.chunks >= r.limit {
@@ -433,6 +461,17 @@ func (r *repeatedDiscoveryReader) next() (discoveryEntry, bool, error) {
 		}
 		r.chunks++
 		r.key = string(r.it.Item().Key())
+		if r.it.Item().IsDeletedOrExpired() {
+			key := r.key
+			nextPhysicalKey(r.it, key)
+			if key == r.cursorKey && r.cursorBit == 127 && !r.wrapped {
+				continue
+			}
+			// A tombstone has no payload or receipt obligation. Persist its seek
+			// position so the next bounded pass does not revisit this deleted range.
+			lastDeleted = key
+			continue
+		}
 		suffix := strings.TrimPrefix(r.key, r.prefix)
 		var err error
 		r.digest, r.first, err = chunkIdentity("discovery/" + suffix)
@@ -450,6 +489,9 @@ func (r *repeatedDiscoveryReader) next() (discoveryEntry, bool, error) {
 		r.loaded, r.bit = true, 0
 	}
 	r.exhausted = true
+	if lastDeleted != "" {
+		return discoveryEntry{stale: true, routeOnly: true, route: fmt.Sprintf("%s|127", lastDeleted), routeClass: r.class}, true, nil
+	}
 	return discoveryEntry{}, false, nil
 }
 
@@ -485,15 +527,15 @@ func (s *Store) updateRepeatedCandidate(tx *badger.Txn, c *Candidate, rOrigin st
 	}
 	c.Repeated = repeated
 	if c.State == "pending" && old.Repeated != repeated {
-		if e := schedule(tx, old, true); e != nil {
+		if e := s.schedule(tx, old, true); e != nil {
 			return e
 		}
-		if e := schedule(tx, *c, false); e != nil {
+		if e := s.schedule(tx, *c, false); e != nil {
 			return e
 		}
 	}
 	if old.Repeated != c.Repeated || old.NormalPinned != c.NormalPinned || len(old.Origins) != len(c.Origins) {
-		return write(tx, "u/"+c.Request.URI, *c)
+		return s.writeCandidate(tx, *c)
 	}
 	return nil
 }
@@ -514,6 +556,10 @@ func (s *Store) flushRepeatedAcks(tx *badger.Txn, cache *repeatedAcks) error {
 
 func (s *Store) RepeatedDispatchStep() (uint64, error) {
 	var step uint64
-	err := s.view(func(tx *badger.Txn) error { return repeatedRead(tx, "repeated/dispatch_step", &step) })
+	view := s.view
+	if s.originCatalogSelected.Load() || s.evidenceOwnerEnabled.Load() {
+		view = s.selectionView
+	}
+	err := view(func(tx *badger.Txn) error { return repeatedRead(tx, "repeated/dispatch_step", &step) })
 	return step, err
 }

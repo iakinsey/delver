@@ -1,11 +1,30 @@
 package application
 
-import "github.com/iakinsey/delver/config"
+import (
+	"context"
+
+	"github.com/iakinsey/delver/config"
+	"github.com/iakinsey/delver/frontier"
+)
+
+func (p *preparedApplication) flushFinalRepeatedProjection(ctx context.Context) error {
+	if p.reporting == nil {
+		return nil
+	}
+	for _, resource := range p.resources {
+		if store, ok := resource.(*frontier.Store); ok {
+			if err := store.DrainRepeatedProjection(ctx, p.reporting); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
 
 // Keep immediate admission for custom resources and pipelines without a
 // recurring publisher over the same native frontier.
 func publisherOwnsAdmission(app config.Application, accumulator config.Worker) bool {
-	if accumulator.Type != "frontier_accumulator" {
+	if accumulator.Type != "frontier_accumulator" && accumulator.Type != "frontier_admission" && accumulator.Type != "frontier_publisher" {
 		return false
 	}
 	return nativePublisherCount(app, accumulator) > 0

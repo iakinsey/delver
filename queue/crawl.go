@@ -35,14 +35,20 @@ type crawlRecord struct {
 	Attempts int
 }
 type crawlQueue struct {
-	commits        atomic.Uint64
-	originMu       sync.RWMutex // protects wiring from the controller startup sampler
-	origins        *flow.OriginAccount
-	originWindow   int
-	originCursor   []byte
-	accountChanges map[string]*crawlRecord // protected by writeMu; applied after commit
-	content        *ContentPolicy
-	policy         *protection.Policy
+	residentDelivery       bool // experimental: durable unfinished records, resident delivery ownership
+	waiting                queueWaitingWrites
+	observer               atomic.Pointer[flow.Controller]
+	commits                atomic.Uint64
+	publicationOutstanding atomic.Int64
+	publicationCountReady  atomic.Bool
+	publicationDelta       int64        // protected by writeMu; applied only after commit
+	originMu               sync.RWMutex // protects wiring from the controller startup sampler
+	origins                *flow.OriginAccount
+	originWindow           int
+	originCursor           []byte
+	accountChanges         map[string]*crawlRecord // protected by writeMu; applied after commit
+	content                *ContentPolicy
+	policy                 *protection.Policy
 	admission
 	db                             *badger.DB
 	params                         CrawlQueueParams
@@ -111,6 +117,9 @@ func (s *crawlQueue) Performance() map[string]int64 {
 	s.originMu.RLock()
 	defer s.originMu.RUnlock()
 	result := map[string]int64{"cache_capacity_bytes": int64(s.params.CacheBudgetMB) << 20, "committed_transactions": int64(s.commits.Load())}
+	result["logical_writes"] = int64(s.waiting.logical.Load())
+	result["waiting_write_batches"] = int64(s.waiting.batches.Load())
+	result["grouped_writes"] = int64(s.waiting.grouped.Load())
 	if s.origins != nil {
 		for key, value := range s.origins.Metrics() {
 			result[key] = value
@@ -166,7 +175,7 @@ func (s *crawlQueue) putProtected(ctx context.Context, msg types.Message, priori
 	if err != nil {
 		return err
 	}
-	return s.update(ctx, func(txn *badger.Txn) error { return s.putRecord(txn, normalized) })
+	return s.updateCount(ctx, 1, func(txn *badger.Txn) error { return s.putRecord(txn, normalized) })
 }
 func (s *crawlQueue) normalizeMessage(msg types.Message) (types.Message, error) {
 	_, err := s.key(msg)
@@ -226,7 +235,8 @@ func (s *crawlQueue) putRecord(txn *badger.Txn, msg types.Message) error {
 			if old.State == "completed" {
 				old.State = "pending"
 			}
-			if old.State != "leased" {
+			residentLeased := s.residentDelivery && s.origins != nil && s.origins.IsLeased(string(key))
+			if old.State != "leased" && !residentLeased {
 				if err := txn.Delete(append([]byte("outputs\x00"), key...)); err != nil {
 					return err
 				}
@@ -253,6 +263,9 @@ func (s *crawlQueue) putRecord(txn *badger.Txn, msg types.Message) error {
 func (s *crawlQueue) Prepare() error {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	s.publicationCountReady.Store(false)
 	if s.closed {
 		return badger.ErrDBClosed
 	}
@@ -350,6 +363,8 @@ func (s *crawlQueue) Prepare() error {
 	if err := batch.Flush(); err != nil {
 		return err
 	}
+	s.publicationOutstanding.Store(counts["pending"] + counts["leased"])
+	s.publicationCountReady.Store(true)
 	for key, record := range rebuilt {
 		if err := s.observeOrigin(key, record); err != nil {
 			return err
@@ -491,7 +506,7 @@ func (s *crawlQueue) endTransaction(msg types.Message, success, blocked bool) er
 	if err != nil {
 		return err
 	}
-	return s.update(context.Background(), func(txn *badger.Txn) error {
+	return s.updateCount(context.Background(), 1, func(txn *badger.Txn) error {
 		item, err := txn.Get(key)
 		if err == badger.ErrKeyNotFound && (blocked || s.policy != nil && errors.Is(s.policy.CheckPayload(msg.Message), protection.ErrBlocked)) {
 			return nil
@@ -556,44 +571,11 @@ func (s *crawlQueue) endTransaction(msg types.Message, success, blocked bool) er
 	})
 }
 func (s *crawlQueue) Len() int64 {
-	s.dbMu.RLock()
-	defer s.dbMu.RUnlock()
-	if s.closed {
-		return -1
-	}
-	var count int64
-	err := s.db.View(func(txn *badger.Txn) error {
-		if _, err := txn.Get([]byte("active_ready\x00" + s.params.CrawlID)); err == nil {
-			opts := badger.DefaultIteratorOptions
-			opts.PrefetchValues = false
-			it := txn.NewIterator(opts)
-			defer it.Close()
-			prefix := []byte("active\x00" + s.params.CrawlID + "\x00")
-			for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
-				count++
-			}
-			return nil
-		} else if err != badger.ErrKeyNotFound {
-			return err
-		}
-		it := txn.NewIterator(badger.DefaultIteratorOptions)
-		defer it.Close()
-		prefix := []byte(s.params.CrawlID + "\x00")
-		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
-			var record crawlRecord
-			if err := it.Item().Value(func(data []byte) error { return json.Unmarshal(data, &record) }); err != nil {
-				return err
-			}
-			if record.State == "pending" || record.State == "leased" {
-				count++
-			}
-		}
-		return nil
-	})
+	counts, err := s.Counts()
 	if err != nil {
 		return -1
 	}
-	return count
+	return counts["pending"] + counts["leased"]
 }
 
 func (s *crawlQueue) LoadOutputs(msg types.Message) ([]types.Message, bool, error) {
@@ -649,7 +631,7 @@ func (s *crawlQueue) saveProtectedOutputs(msg types.Message, outputs []types.Mes
 	if err != nil {
 		return err
 	}
-	return s.update(context.Background(), func(txn *badger.Txn) error { return txn.Set(append([]byte("outputs\x00"), key...), data) })
+	return s.updateCount(context.Background(), 1, func(txn *badger.Txn) error { return txn.Set(append([]byte("outputs\x00"), key...), data) })
 }
 
 func (s *crawlQueue) ReferencedObjects() ([]types.UUID, error) {
@@ -748,6 +730,10 @@ func (s *crawlQueue) Health() string {
 }
 
 func (s *crawlQueue) update(ctx context.Context, fn func(*badger.Txn) error) error {
+	return s.updateCount(ctx, 128, fn)
+}
+
+func (s *crawlQueue) updateCount(ctx context.Context, records int, fn func(*badger.Txn) error) error {
 	defer func() {
 		if s.params.NotifyDispatch {
 			select {
@@ -765,7 +751,7 @@ func (s *crawlQueue) update(ctx context.Context, fn func(*badger.Txn) error) err
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err := s.transaction(fn)
+		err := s.coalescedTransaction(ctx, records, fn)
 		if err != badger.ErrConflict {
 			return err
 		}
@@ -784,7 +770,7 @@ func (s *crawlQueue) dispatchUpdate(fn func(*badger.Txn) error) error {
 	if s.closed {
 		return badger.ErrDBClosed
 	}
-	return s.transaction(fn)
+	return s.coalescedTransaction(context.Background(), 1, fn)
 }
 
 func (s *crawlQueue) adjustCount(tx *badger.Txn, state string, delta int64) error {
@@ -803,23 +789,89 @@ func (s *crawlQueue) adjustCount(tx *badger.Txn, state string, delta int64) erro
 	if err != nil {
 		return err
 	}
-	return tx.Set(key, data)
+	if err := tx.Set(key, data); err != nil {
+		return err
+	}
+	if state == "pending" || state == "leased" {
+		s.publicationDelta += delta
+	}
+	return nil
 }
 
 // Queue mutations share state counters, so competing optimistic writers cannot
 // commit concurrently. Serialize them to avoid conflict storms between the pump,
 // producers and acknowledgments while retaining concurrent snapshot reads.
 func (s *crawlQueue) transaction(fn func(*badger.Txn) error) error {
+	return s.withWriter(func() error { return s.transactionLocked(fn) })
+}
+
+func (s *crawlQueue) withWriter(fn func() error) error {
+	observer := s.observer.Load()
+	started := time.Now()
 	s.writeMu.Lock()
+	if observer != nil {
+		observer.Measure("request_queue_write_wait", time.Since(started))
+	}
 	defer s.writeMu.Unlock()
+	return fn()
+}
+
+// The caller holds writeMu through both durable commit and ownership updates.
+func (s *crawlQueue) transactionLocked(fn func(*badger.Txn) error) error {
+	observer := s.observer.Load()
+	s.publicationDelta = 0
+	defer func() { s.publicationDelta = 0 }()
 	if s.origins != nil {
 		s.accountChanges = map[string]*crawlRecord{}
 	}
 	defer func() { s.accountChanges = nil }()
-	if err := s.db.Update(fn); err != nil {
+	cached := s.publicationCountReady.Load()
+	var count int64
+	var countReady bool
+	var operationErr error
+	var operationTime time.Duration
+	transactionStarted := time.Now()
+	err := s.db.Update(func(tx *badger.Txn) error {
+		operationStarted := time.Now()
+		defer func() { operationTime += time.Since(operationStarted) }()
+		operationErr = fn(tx)
+		if operationErr != nil {
+			return operationErr
+		}
+		if !cached {
+			count, countReady, operationErr = s.publicationCount(tx)
+			if operationErr != nil {
+				return operationErr
+			}
+		}
+		return nil
+	})
+	if observer != nil {
+		observer.Measure("request_queue_operation", operationTime)
+		// This includes transaction setup and synchronous commit, not only fsync.
+		observer.Measure("request_queue_transaction_overhead", max(time.Duration(0), time.Since(transactionStarted)-operationTime))
+	}
+	if err != nil {
+		// A commit error can leave durability ambiguous. Fall back to the
+		// database until a successful owner transaction reconciles the count.
+		if operationErr == nil {
+			s.publicationCountReady.Store(false)
+		}
 		return err
 	}
 	s.commits.Add(1)
+	if cached {
+		s.publicationOutstanding.Add(s.publicationDelta)
+	} else if countReady {
+		s.publicationOutstanding.Store(count)
+		s.publicationCountReady.Store(true)
+	}
+	accountingStarted := time.Now()
+	defer func() {
+		if observer != nil {
+			observer.Measure("request_queue_accounting", time.Since(accountingStarted))
+		}
+	}()
 	for key, record := range s.accountChanges {
 		if err := s.observeOrigin(key, record); err != nil {
 			return err

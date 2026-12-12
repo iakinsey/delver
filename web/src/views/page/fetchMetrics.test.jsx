@@ -38,13 +38,52 @@ describe("fetch admission diagnostics", () => {
     expect(resource).toHaveTextContent("admission ready: 3");
     expect(resource).toHaveTextContent("origin outstanding: 6");
   });
+  it("shows publisher phase p99 and threshold counts", () => {
+    render(
+      <FetchMetrics
+        data={{
+          latencies: {
+            publisher_maintenance_discovery: { count: 20, p99_ms: 87 },
+          },
+          counters: { timing_publisher_selection_over_100ms: 2 },
+        }}
+      />,
+    );
+    expect(
+      screen.getByRole("columnheader", { name: "p99 ms" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("publisher maintenance discovery").closest("tr"),
+    ).toHaveTextContent("87");
+    expect(
+      screen.getByText("timing_publisher_selection_over_100ms: 2"),
+    ).toBeInTheDocument();
+  });
   it("accepts historical snapshots without host admission fields", () => {
     render(
-      <FetchMetrics data={{ dispatch: { eligible: 0 }, mode: "fixed" }} />,
+      <FetchMetrics
+        data={{
+          dispatch: { eligible: 0 },
+          mode: "fixed",
+          latencies: { attempt: { count: 1, p95_ms: 100 } },
+        }}
+      />,
     );
     expect(screen.getByText(/^Selection:/)).toHaveTextContent(
       "Host deferred: 0",
     );
     expect(screen.queryByText(/undefined|NaN/)).toBeNull();
+    expect(screen.getByText("—")).toBeInTheDocument();
   });
+});
+
+it("labels bounded distinct-content estimates", () => {
+  render(
+    <FetchMetrics
+      data={{ rates: { unique_html: 2 } }}
+      frontier={{ unique_html_estimated: 1 }}
+    />,
+  );
+  expect(screen.getByText("Unique HTML/s (est.)")).toBeTruthy();
+  expect(screen.queryByText("Unique HTML/s")).toBeNull();
 });

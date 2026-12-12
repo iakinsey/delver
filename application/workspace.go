@@ -22,6 +22,9 @@ import (
 )
 
 type CrawlRun struct {
+	FrontierArchives      []string            `json:"frontier_archives,omitempty"`
+	FrontierBackend       string              `json:"frontier_backend,omitempty"`
+	FrontierMigration     string              `json:"frontier_migration,omitempty"`
 	ConfigurationSnapshot json.RawMessage     `json:"configuration_snapshot,omitempty"`
 	Desired               string              `json:"desired"`
 	LogsScoped            bool                `json:"logs_scoped,omitempty"`
@@ -65,6 +68,11 @@ type crawlSlot struct {
 	clockRunning bool
 }
 type Workspace struct {
+	registryVersion    int
+	clockDirty         bool
+	clocks             map[string]runClock
+	originFormatEpoch  uint64
+	originFormatActive int
 	protectionCleanup  protectionCleanupControl
 	storageAudits      map[string]*storageAudit
 	repeatedJobs       map[string]context.CancelFunc
@@ -200,6 +208,10 @@ func NewWorkspace(parent context.Context, options Options) (*Workspace, error) {
 			}
 		}
 	}
+	if e := w.loadRunClocks(); e != nil {
+		w.CloseWithoutMonitor()
+		return nil, e
+	}
 	if e := w.importRunState(); e != nil {
 		w.CloseWithoutMonitor()
 		return nil, e
@@ -217,7 +229,7 @@ func NewWorkspace(parent context.Context, options Options) (*Workspace, error) {
 				w.CloseWithoutMonitor()
 				return nil, errs.NewRequestError("invalid persisted crawl operation")
 			}
-			if op.State != "accepted" && op.State != "running" && op.State != "completed" && op.State != "failed" {
+			if op.State != "accepted" && op.State != "running" && op.State != "completed" && op.State != "failed" && op.State != "cancelled" {
 				w.CloseWithoutMonitor()
 				return nil, errs.NewRequestError("invalid persisted crawl operation state")
 			}
@@ -242,7 +254,7 @@ func NewWorkspace(parent context.Context, options Options) (*Workspace, error) {
 		}
 		slot := newCrawlSlot()
 		w.slots[id] = slot
-		if len(r.Runs) > 0 && r.Deletion == nil {
+		if !options.MaintenanceOnly && len(r.Runs) > 0 && r.Deletion == nil {
 			run := r.Runs[len(r.Runs)-1]
 			if !validWorkspaceID(run.ID) {
 				w.CloseWithoutMonitor()
@@ -265,8 +277,10 @@ func NewWorkspace(parent context.Context, options Options) (*Workspace, error) {
 			}
 		}
 	}
-	w.background.Add(1)
-	go w.protectionLoop()
+	if !options.MaintenanceOnly {
+		w.background.Add(1)
+		go w.protectionLoop()
+	}
 	go w.monitor()
 	return w, nil
 }
@@ -292,9 +306,19 @@ func (w *Workspace) saveLocked() (err error) {
 		} else {
 			w.persistenceError = ""
 			w.dirty = false
+			w.clockDirty = false
+			w.clocks = nil
 		}
 	}()
-	b, err := json.MarshalIndent(workspaceRegistry{Version: 3, Settings: w.settings, Crawls: w.records}, "", "  ")
+	version := w.registryVersion
+	if version == 0 {
+		version = 3
+	}
+	version, err = originRegistryVersion(version, w.records)
+	if err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(workspaceRegistry{Version: version, Settings: w.settings, Crawls: w.records}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -321,6 +345,15 @@ func (w *Workspace) saveLocked() (err error) {
 		return err
 	}
 	defer d.Close()
+	// Publish the full registry durably before retiring its elapsed overlay.
+	if err = d.Sync(); err != nil {
+		return err
+	}
+	if err = os.Remove(filepath.Join(w.root, "runtime-clock.json")); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
 	return d.Sync()
 }
 func (w *Workspace) openSupervisor(r *CrawlRecord, run CrawlRun) (*Supervisor, error) {
@@ -336,7 +369,11 @@ func (w *Workspace) openSupervisor(r *CrawlRecord, run CrawlRun) (*Supervisor, e
 	a.Config.API.Enabled = false
 	a.Config.Streamer.Enabled = false
 	a.Config.HTTPClient.Protection = w.protection
-	s, err := newSupervisor(w.ctx, a)
+	runtimeContext := w.ctx
+	if len(r.Runs) == 0 || run.State == "starting" || run.State == "failed" {
+		runtimeContext = context.WithValue(runtimeContext, originInitializationKey{}, originInitializer(w.initializeEmptyOriginCatalog))
+	}
+	s, err := newSupervisor(runtimeContext, a)
 	if err != nil {
 		return nil, err
 	}
@@ -469,7 +506,7 @@ func (w *Workspace) Close() error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.dirty {
+	if w.dirty || w.clockDirty {
 		if err := w.saveLocked(); err != nil && first == nil {
 			first = err
 		}
@@ -656,6 +693,10 @@ func (w *Workspace) HandleCrawls(ctx context.Context, action string, raw json.Ra
 	if action == "storage_status" {
 		return w.storageStatus(ctx, r, slot, req.RunID)
 	}
+	// Storage-format operations use the existing serialized command endpoint.
+	if action == "command" && (req.Action == "frontier_migrate" || req.Action == "origin_migrate" || req.Action == "origin_restore") {
+		return w.handleMaintenance(ctx, r, slot, req.Action, raw)
+	}
 	if isMaintenance(action) || action == "maintenance_cancel" {
 		return w.handleMaintenance(ctx, r, slot, action, raw)
 	}
@@ -695,7 +736,7 @@ func (w *Workspace) HandleCrawls(ctx context.Context, action string, raw json.Ra
 			runID = r.Runs[len(r.Runs)-1].ID
 			root = w.runRoot(r.ID, runID)
 		}
-		a, err := w.compileCrawl(root, runID, d)
+		a, err := w.compileCrawl(root, runID, d, guidedRunBackend(r))
 		if err != nil {
 			return nil, err
 		}
@@ -754,7 +795,7 @@ func (w *Workspace) HandleCrawls(ctx context.Context, action string, raw json.Ra
 				d = *r.Draft
 			}
 			if r.Expert == nil && r.ExpertDraft == nil {
-				compiled, err := w.compileCrawl(filepath.Join(w.root, "preview"), "preview", d)
+				compiled, err := w.compileCrawl(filepath.Join(w.root, "preview"), "preview", d, guidedRunBackend(r))
 				if err != nil {
 					return nil, err
 				}
@@ -819,7 +860,7 @@ func (w *Workspace) HandleCrawls(ctx context.Context, action string, raw json.Ra
 			if err != nil {
 				return nil, err
 			}
-			if _, err := w.compileCrawl(filepath.Join(w.root, "preview"), "preview", d); err != nil {
+			if _, err := w.compileCrawl(filepath.Join(w.root, "preview"), "preview", d, guidedRunBackend(r)); err != nil {
 				return nil, err
 			}
 			if r.Expert != nil || r.ExpertDraft != nil {
@@ -949,6 +990,13 @@ func (w *Workspace) applyRun(r *CrawlRecord, slot *crawlSlot, action string, rev
 		run = r.Runs[len(r.Runs)-1]
 	}
 	run.Definition, run.Expert = d, expert
+	if len(r.Runs) == 0 {
+		if err := prepareNewRunBackend(w.runRoot(r.ID, run.ID), &run); err != nil {
+			w.mu.Unlock()
+			return nil, err
+		}
+		expert = run.Expert
+	}
 	if r.Draft != nil || r.ExpertDraft != nil {
 		run.Continued = 0
 	}

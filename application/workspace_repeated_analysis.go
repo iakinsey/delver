@@ -40,24 +40,18 @@ type RepeatedAnalysisProgress struct {
 
 func resultPaths(run CrawlRun, root string) ([]string, error) {
 	paths := []string{}
-	seen := map[string]bool{}
 	a, err := prepareRunPipeline(root, run)
 	if err != nil {
 		return nil, err
 	}
-	for _, worker := range a.Workers {
-		if worker.Type == "jsonl_sink" {
-			var p struct {
-				Path string `json:"path"`
-			}
-			if err = json.Unmarshal(worker.Parameters, &p); err != nil {
-				return nil, err
-			}
-			if !seen[p.Path] {
-				paths = append(paths, p.Path)
-				seen[p.Path] = true
-			}
+	for _, worker := range historyOutputWorkers(a) {
+		var p struct {
+			Path string `json:"path"`
 		}
+		if err = json.Unmarshal(worker.Parameters, &p); err != nil {
+			return nil, err
+		}
+		paths = append(paths, p.Path)
 	}
 	return paths, nil
 }
@@ -100,6 +94,12 @@ func boundedAnalysisLine(ctx context.Context, r *bufio.Reader) ([]byte, int64, e
 		return line, n, err
 	}
 }
+
+type nativeStoredRepeatedAnalyzer interface {
+	AnalyzeStoredRepeated(context.Context, string, message.CompositeAnalysis, []string) error
+	MaintainStoredRepeated(context.Context) (bool, error)
+}
+
 func (w *Workspace) executeRepeatedAnalysis(parent context.Context, r *CrawlRecord, slot *crawlSlot, op *Operation) error {
 	var req repeatedRequest
 	if err := json.Unmarshal(op.Input, &req); err != nil {
@@ -154,7 +154,7 @@ func (w *Workspace) executeRepeatedAnalysis(parent context.Context, r *CrawlReco
 			return err
 		}
 		slot.mu.Lock()
-		err := w.withRepeatedStore(ctx, r, slot, progress.RunID, func(store *frontier.Store, ledger *report.Store, run CrawlRun) error {
+		process := func(store *frontier.Store, ledger *report.Store, run CrawlRun, native nativeStoredRepeatedAnalyzer) error {
 			progress.RunID = run.ID
 			if w.protection.HasUnfinished() {
 				return fmt.Errorf("analysis interrupted by protection cleanup; resume after cleanup")
@@ -259,6 +259,21 @@ func (w *Workspace) executeRepeatedAnalysis(parent context.Context, r *CrawlReco
 					if id == "" {
 						id = fmt.Sprintf("%x", sha256.Sum256(line))
 					}
+					if native != nil {
+						if err := native.AnalyzeStoredRepeated(ctx, id, c, links); errors.Is(err, protection.ErrBlocked) {
+							progress.Protected++
+						} else if err != nil {
+							return err
+						} else {
+							progress.Records++
+						}
+						progress.Offset += size
+						if readErr == io.EOF {
+							progress.ReadComplete = true
+							break
+						}
+						continue
+					}
 					prepared, prepareErr := store.PrepareRepeatedAnalysis(ctx, id, c, links)
 					if prepareErr != nil {
 						return prepareErr
@@ -270,7 +285,9 @@ func (w *Workspace) executeRepeatedAnalysis(parent context.Context, r *CrawlReco
 						break
 					}
 				}
-				if err = store.AnalyzeRepeatedBatch(ctx, batch, progress.Epoch); errors.Is(err, protection.ErrBlocked) {
+				if native != nil {
+					// Each native owner has synchronously committed its replayable observation.
+				} else if err = store.AnalyzeRepeatedBatch(ctx, batch, progress.Epoch); errors.Is(err, protection.ErrBlocked) {
 					// A policy change between preparation and commit must not drop
 					// unrelated records. Recheck each item behind the same fence.
 					for _, item := range batch {
@@ -289,6 +306,14 @@ func (w *Workspace) executeRepeatedAnalysis(parent context.Context, r *CrawlReco
 				}
 			}
 
+			if native != nil {
+				done, err := native.MaintainStoredRepeated(ctx)
+				if err != nil {
+					return err
+				}
+				progress.Complete = progress.ReadComplete && done
+				return nil
+			}
 			if err = store.MaintainRepeatedRouting(ctx, 128); err != nil {
 				return err
 			}
@@ -309,7 +334,19 @@ func (w *Workspace) executeRepeatedAnalysis(parent context.Context, r *CrawlReco
 			}
 			progress.Complete = progress.ReadComplete && state.Routing.Completed >= progress.RoutingTarget && projected >= progress.ProjectionTarget
 			return nil
+		}
+		handled, err := w.withOriginFrontier(ctx, r, slot, progress.RunID, func(resource interface{}, run CrawlRun) error {
+			native, ok := resource.(nativeStoredRepeatedAnalyzer)
+			if !ok {
+				return fmt.Errorf("native frontier does not declare stored-analysis support")
+			}
+			return process(nil, nil, run, native)
 		})
+		if !handled {
+			err = w.withRepeatedStore(ctx, r, slot, progress.RunID, func(store *frontier.Store, ledger *report.Store, run CrawlRun) error {
+				return process(store, ledger, run, nil)
+			})
+		}
 		slot.mu.Unlock()
 		if err != nil {
 			return err
@@ -322,6 +359,18 @@ func (w *Workspace) executeRepeatedAnalysis(parent context.Context, r *CrawlReco
 		w.mu.Unlock()
 		if err != nil {
 			return err
+		}
+		if handled && progress.ReadComplete && !progress.Complete {
+			// Limited lookup or a not-yet-committed live source can leave
+			// reconciliation pending. Yield outside both workspace locks rather
+			// than spinning and repeatedly reopening a stopped run's owners.
+			timer := time.NewTimer(25 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
 		}
 	}
 	return nil

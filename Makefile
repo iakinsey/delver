@@ -14,6 +14,23 @@ DISK_ROOT ?= $(HOME)/.cache/delver-validation/million-disk
 .PHONY: build ui test-setup test test-race test-static test-ui test-ui-coverage test-inventory test-benchmark test-discovery-benchmark test-soak test-million test-million-disk test-storage-scale test-elasticsearch test-tor validate-local validate
 build: ui
 	go build -o build/delver .
+	cp originfrontier/THIRD_PARTY_NOTICES.txt build/THIRD_PARTY_NOTICES.txt
+.PHONY: test-frontierlab test-frontiercodec test-frontiercodec-race test-frontiercodec-static
+# Keep the original comparison-suite command as an alias.
+test-frontierlab: test-frontiercodec
+test-frontiercodec:
+	go -C frontiercodec test ./... -count=1
+test-frontiercodec-race:
+	go -C frontiercodec test -race ./... -count=1
+test-frontiercodec-static:
+	go -C frontiercodec vet ./...
+.PHONY: test-frontiernext test-frontiernext-race test-frontiernext-static
+test-frontiernext:
+	go -C originfrontier test ./... -count=1
+test-frontiernext-race:
+	go -C originfrontier test -race ./... -count=1
+test-frontiernext-static:
+	go -C originfrontier vet ./...
 ui:
 	npm --prefix web run build
 	node scripts/package-ui.mjs
@@ -24,12 +41,18 @@ test-inventory:
 	node scripts/check-test-inventory.mjs
 test: test-inventory
 	go test -count=1 ./...
+	$(MAKE) test-frontiernext
+	$(MAKE) test-frontiercodec
 	npm --prefix web test
 	python3 -m unittest discover -s scripts -p 'test_*.py'
 test-race:
 	go test -race -count=1 ./...
-test-static:
+	$(MAKE) test-frontiernext-race
+	$(MAKE) test-frontiercodec-race
+test-static: test-frontier-notices
 	go vet ./...
+	$(MAKE) test-frontiernext-static
+	$(MAKE) test-frontiercodec-static
 	@test -z "$$(gofmt -l $$(rg --files -g '*.go'))" || (echo 'Go formatting check failed'; exit 1)
 	cd web && npx prettier --check src e2e playwright.config.js vite.config.js
 	git diff --check
@@ -52,6 +75,11 @@ test-million-disk:
 	@mkdir -p "$(DISK_ROOT)"
 	@test "$$(stat -f -c %T "$(DISK_ROOT)")" != tmpfs || (echo 'DISK_ROOT must be on persistent storage'; exit 1)
 	DELVER_REPEATED_SCALE=1 DELVER_FRONTIER_MILLION=1 DELVER_FRONTIER_URLS=1000000 DELVER_FRONTIER_HISTORY_URLS=10000 DELVER_VALIDATION_ROOT="$(DISK_ROOT)" go test ./frontier -run '^TestFrontierMillionURLs$$' -count=1 -timeout=$(MILLION_DISK_TIMEOUT) -v
+.PHONY: test-native-million-disk
+test-native-million-disk:
+	@mkdir -p "$(DISK_ROOT)"
+	@test "$$(stat -f -c %T "$(DISK_ROOT)")" != tmpfs || (echo 'DISK_ROOT must be on persistent storage'; exit 1)
+	cd originfrontier && DELVER_NATIVE_MILLION=1 DELVER_NATIVE_URLS=1000000 DELVER_VALIDATION_ROOT="$(abspath $(DISK_ROOT))" go test . -run '^TestNativeFrontierMillionLifecycle$$' -count=1 -timeout=$(MILLION_DISK_TIMEOUT) -v
 test-storage-scale:
 	DELVER_FRONTIER_SCALE=1 go test ./frontier -run '^TestFrontierScale$$' -count=1 -timeout=20m -v
 test-elasticsearch:
@@ -104,3 +132,21 @@ test-repeated-history:
 test-maintenance:
 	go test ./history ./protection ./recovery ./frontier ./application -run 'Context|Recovery|Compressed|Conversion|Reclamation|Storage|ProtectionReassessment|Maintenance' -count=1
 	python3 -m unittest discover -s scripts -p 'test_*.py'
+
+.PHONY: test-origin-history-scale test-origin-active-scale test-origin-migration
+# Isolated scheduling-model scale; every retained URL uses the real payload and
+# exact lookup. Full lifecycle coverage remains in the two million-URL targets.
+test-origin-history-scale:
+	DELVER_ORIGIN_HISTORY_SCALE=1 DELVER_VALIDATION_ROOT="$(VALIDATION_ROOT)/origin-history" go test ./frontier -run '^TestOriginCatalogRetainedHistoryScale$$' -count=1 -timeout=6h -v
+
+# Grow the active directory independently of cold URL history.
+test-origin-active-scale:
+	DELVER_ORIGIN_HISTORY_SCALE=1 DELVER_ORIGIN_HISTORY_LIMIT=1000 DELVER_ORIGIN_ACTIVE_ORIGINS=1000000 DELVER_VALIDATION_ROOT="$(VALIDATION_ROOT)/origin-active" go test ./frontier -run '^TestOriginCatalogRetainedHistoryScale$$' -count=1 -timeout=6h -v
+# Requires a separately registered private clone; never opens production data.
+test-origin-migration:
+	@test -n "$${DELVER_ORIGIN_REPLAY_ROOT}" -a -n "$${DELVER_ORIGIN_MIGRATION_CLONE}" || (echo 'A verified replay root and registered migration clone are required'; exit 1)
+	DELVER_ORIGIN_REAL_MIGRATION=1 go test ./frontier -run '^TestOriginCatalogRealMigrationRoundTrip$$' -count=1 -timeout=3h -v
+
+.PHONY: test-frontier-notices
+test-frontier-notices:
+	python3 scripts/check-frontier-notices.py

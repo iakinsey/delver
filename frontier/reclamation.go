@@ -94,7 +94,10 @@ func (s *Store) Maintain(ctx context.Context, now time.Time) error {
 	}
 	state := s.ReclamationStats()
 	if !now.Before(state.Next) {
-		return s.Reclaim(ctx)
+		if err := s.Reclaim(ctx); err != nil {
+			return err
+		}
+		return s.rebuildSchedulingSpans(ctx)
 	}
 	return nil
 }

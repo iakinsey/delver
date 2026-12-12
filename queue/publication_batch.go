@@ -89,7 +89,7 @@ func (s *crawlQueue) PutBatchContext(ctx context.Context, messages []types.Messa
 		var pending []EnqueueResult
 		var deferred error
 		err := s.policy.GuardMany(labels, func() error {
-			return s.update(ctx, func(tx *badger.Txn) error {
+			return s.updateCount(ctx, n, func(tx *badger.Txn) error {
 				pending = nil
 				deferred = nil
 				for _, msg := range prepared[offset : offset+n] {

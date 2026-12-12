@@ -2,10 +2,13 @@ package frontier
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"github.com/dgraph-io/badger/v3"
 	"github.com/iakinsey/delver/report"
 	"github.com/iakinsey/delver/types/message"
+	"strings"
 )
 
 // ReportPage reads bounded retained URL and staged-discovery records without
@@ -30,12 +33,27 @@ func reportPage(ctx context.Context, db *badger.DB, cursor string, limit int) ([
 		opts.PrefetchValues = false
 		it := tx.NewIterator(opts)
 		defer it.Close()
-		for _, prefix := range []string{"staged/", "u/"} {
-			if cursor != "" && cursor > prefix+"\xff" {
+		primary, err := primaryPrefix(tx)
+		if err != nil {
+			return err
+		}
+		if primary == "mc/url/" {
+			if strings.HasPrefix(cursor, "origin:") {
+				raw, e := hex.DecodeString(strings.TrimPrefix(cursor, "origin:"))
+				if e != nil {
+					return fmt.Errorf("invalid report cursor")
+				}
+				cursor = string(raw)
+			} else {
+				cursor = ""
+			}
+		}
+		for _, prefix := range []string{"staged/", primary} {
+			if cursor != "" && ((primary == "u/" && cursor > prefix+"\xff") || (primary == "mc/url/" && prefix == "staged/" && strings.HasPrefix(cursor, primary))) {
 				continue
 			}
 			seek := prefix
-			if cursor >= prefix {
+			if strings.HasPrefix(cursor, prefix) {
 				seek = cursor + "\x00"
 			}
 			for it.Seek([]byte(seek)); it.ValidForPrefix([]byte(prefix)); it.Next() {
@@ -48,7 +66,7 @@ func reportPage(ctx context.Context, db *badger.DB, cursor string, limit int) ([
 				key := string(it.Item().Key())
 				var req message.FetcherRequest
 				if e := it.Item().Value(func(raw []byte) error {
-					if prefix == "u/" {
+					if prefix == primary {
 						var c Candidate
 						if e := json.Unmarshal(raw, &c); e != nil {
 							return e
@@ -62,6 +80,9 @@ func reportPage(ctx context.Context, db *badger.DB, cursor string, limit int) ([
 				}
 				out = append(out, report.URL{URI: req.URI, Origin: req.Origin})
 				next = key
+				if primary == "mc/url/" {
+					next = "origin:" + hex.EncodeToString([]byte(key))
+				}
 			}
 		}
 		next = ""

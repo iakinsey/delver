@@ -34,7 +34,7 @@ func init() {
 		}
 		return &frontierworker.Admission{Store: store, AllowedHostSuffixes: suffixes}, nil
 	}, ContentMetadataOnly)
-	RegisterResourceWithRuntime("frontier_store", func(_ context.Context, raw json.RawMessage, deps RuntimeDependencies) (interface{}, error) {
+	RegisterResourceWithRuntime("frontier_store", func(ctx context.Context, raw json.RawMessage, deps RuntimeDependencies) (interface{}, error) {
 		p := frontier.StoreParams{Retention: frontier.DefaultRetention()}
 		if err := decodeParameters(raw, &p); err != nil {
 			return nil, err
@@ -43,7 +43,18 @@ func init() {
 			p.Traps = deps.Configuration.Traps
 		}
 		p.ExcludedExtensions = append(p.ExcludedExtensions, deps.Configuration.HTTPClient.ExcludedExtensions...)
-		return frontier.OpenStore(p)
+		store, err := frontier.OpenStore(p)
+		if err != nil {
+			return nil, err
+		}
+		store.SetProtection(deps.Configuration.HTTPClient.Protection)
+		if initialize, ok := ctx.Value(originInitializationKey{}).(originInitializer); ok {
+			if err := initialize(ctx, store); err != nil {
+				_ = store.Close()
+				return nil, err
+			}
+		}
+		return store, nil
 	}, ContentMetadataOnly)
 	for name, kind := range map[string]string{"frontier_accumulator": "accumulator", "frontier_publisher": "publisher", "frontier_cleanup": "cleanup"} {
 		kind := kind

@@ -63,33 +63,42 @@ func serveSOCKSFixture(ctx context.Context, conn net.Conn) {
 		return
 	}
 	auth := false
+	plain := false
 	for _, m := range methods {
 		if m == 2 {
 			auth = true
 		}
+		if m == 0 && os.Getenv("DELVER_WORKSPACE_FIXTURE_MODE") == "frontier-ceiling" {
+			plain = true
+		}
 	}
-	if !auth {
+	if !auth && !plain {
 		conn.Write([]byte{5, 255})
 		return
 	}
-	conn.Write([]byte{5, 2})
-	version, err := read(1)
-	if err != nil || version[0] != 1 {
-		return
+	user := ""
+	if plain {
+		conn.Write([]byte{5, 0})
+	} else {
+		conn.Write([]byte{5, 2})
+		version, err := read(1)
+		if err != nil || version[0] != 1 {
+			return
+		}
+		user, err = readString()
+		if err != nil {
+			return
+		}
+		password, err := readString()
+		if err != nil {
+			return
+		}
+		if !(user == "operator" && password == "browser-proxy-secret") && !(strings.HasPrefix(user, "session-") && len(password) == 64) {
+			conn.Write([]byte{1, 1})
+			return
+		}
+		conn.Write([]byte{1, 0})
 	}
-	user, err := readString()
-	if err != nil {
-		return
-	}
-	password, err := readString()
-	if err != nil {
-		return
-	}
-	if !(user == "operator" && password == "browser-proxy-secret") && !(strings.HasPrefix(user, "session-") && len(password) == 64) {
-		conn.Write([]byte{1, 1})
-		return
-	}
-	conn.Write([]byte{1, 0})
 	request, err := read(4)
 	if err != nil || request[0] != 5 || request[1] != 1 {
 		return
@@ -116,6 +125,9 @@ func serveSOCKSFixture(ctx context.Context, conn net.Conn) {
 	}
 	socksEvents.Lock()
 	socksEvents.Rows = append(socksEvents.Rows, socksEvent{User: user, Host: host, AddressType: request[3]})
+	if len(socksEvents.Rows) > 65536 {
+		socksEvents.Rows = append([]socksEvent(nil), socksEvents.Rows[len(socksEvents.Rows)-32768:]...)
+	}
 	socksEvents.Unlock()
 	// The reserved .invalid host deliberately cannot work without this proxy.
 	if host == "crawl-proxy.invalid" || host == "localhost" || strings.HasSuffix(host, ".onion") {
@@ -124,7 +136,19 @@ func serveSOCKSFixture(ctx context.Context, conn net.Conn) {
 	if host != "127.0.0.1" {
 		return
 	}
-	remote, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(port)))))
+	targetPort := int(binary.BigEndian.Uint16(port))
+	if os.Getenv("DELVER_WORKSPACE_FIXTURE_MODE") == "frontier-ceiling" {
+		forwardAddress := os.Getenv("DELVER_WORKSPACE_FIXTURE_HTTP_PORT")
+		if targetPort == 443 {
+			forwardAddress = os.Getenv("DELVER_WORKSPACE_FIXTURE_HTTPS_PORT")
+		}
+		forward, e := strconv.Atoi(forwardAddress)
+		if e != nil || forward < 1 || forward > 65535 {
+			return
+		}
+		targetPort = forward
+	}
+	remote, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(targetPort)))
 	if err != nil {
 		conn.Write([]byte{5, 5, 0, 1, 0, 0, 0, 0, 0, 0})
 		return
@@ -133,6 +157,14 @@ func serveSOCKSFixture(ctx context.Context, conn net.Conn) {
 	if _, err = conn.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0}); err != nil {
 		return
 	}
+	// The deadline bounds the handshake, not a reusable HTTP connection.
+	// Otherwise an ordinary request crossing the 30-second connection age can
+	// be truncated even though the destination completed its response.
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return
+	}
+	stop := context.AfterFunc(ctx, func() { conn.Close(); remote.Close() })
+	defer stop()
 	done := make(chan struct{})
 	go func() { io.Copy(remote, conn); remote.Close(); close(done) }()
 	io.Copy(conn, remote)

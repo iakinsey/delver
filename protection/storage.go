@@ -154,7 +154,15 @@ func (p *Policy) persistLocked() (result error) {
 		if result != nil {
 			p.cancelLocked()
 		}
-		p.current.Store(&policyIndex{p.domains, p.urls, p.quarantines, result != nil})
+		// Persistence of progress/review metadata does not change enforcement.
+		// Replacing its immutable index here would invalidate an in-progress
+		// cleanup's own fence each time it reported progress. Enforcement changes
+		// publish through reindexLocked/reindexQuarantinesLocked; a storage-health
+		// transition still fences every previously admitted operation immediately.
+		index := p.current.Load()
+		if index == nil || index.unavailable != (result != nil) {
+			p.current.Store(&policyIndex{p.domains, p.urls, p.quarantines, result != nil})
+		}
 		if p.healthChanged != nil {
 			close(p.healthChanged)
 		}

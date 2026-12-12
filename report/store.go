@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	_ "github.com/mattn/go-sqlite3"
 	"golang.org/x/net/idna"
@@ -28,13 +29,17 @@ type Writer interface {
 	Response(context.Context, string, int) error
 }
 type Store struct {
-	policy    *protection.Policy
-	db        *sql.DB
-	write     *sync.Mutex
-	path      string
-	writer    *ledgerWriter
-	closeOnce sync.Once
-	closeErr  error
+	policy           *protection.Policy
+	db               *sql.DB
+	write            *sync.Mutex
+	path             string
+	writer           *ledgerWriter
+	closeOnce        sync.Once
+	closed           atomic.Bool
+	closeErr         error
+	nativeURLWriter  atomic.Pointer[nativeURLWriter]
+	walPrefixCapable bool
+	walPageSize      int64
 }
 
 // Handles for live workers, historical import and API reads share one writer
@@ -42,8 +47,19 @@ type Store struct {
 // between consecutive import batches.
 type ledgerWriter struct {
 	sync.Mutex
-	waiting waitingWrites
-	refs    int
+	waiting                 waitingWrites
+	refs                    int
+	coalescedCommitAttempts atomic.Int64
+	coalescedCommittedCalls atomic.Int64
+	checkpointMark          *walReadMark
+	checkpointMarkActive    atomic.Int64
+	checkpointPrefixPasses  atomic.Int64
+	checkpointFullBarriers  atomic.Int64
+	checkpointUnapplied     atomic.Int64
+	nativeTxAdvanced        bool // owned by the existing serialized SQL writer
+	nativeCommitAttempts    atomic.Int64
+	nativeCommitOver250     atomic.Int64
+	nativeCommitMaxNS       atomic.Int64
 }
 
 var ledgerWriters = struct {
@@ -97,7 +113,7 @@ const hostConnections = `(SELECT COUNT(*) FROM (
 ))`
 
 func hostCursor(h Host) string { return fmt.Sprintf("connections:%d:%s", h.Connections, h.Name) }
-func (s *Store) searchCursor(ctx context.Context, after string) (int64, string, error) {
+func (s *Store) searchCursor(ctx context.Context, reader *protectedReader, after string) (int64, string, error) {
 	if len(after) > 4096 {
 		return 0, "", fmt.Errorf("host cursor too long")
 	}
@@ -114,7 +130,7 @@ func (s *Store) searchCursor(ctx context.Context, after string) (int64, string, 
 	}
 	// Retain the hostname cursor accepted by older clients.
 	var count int64
-	e := s.db.QueryRowContext(ctx, "SELECT "+hostConnections+" FROM hosts h WHERE h.name=?", after).Scan(&count)
+	e := reader.QueryRowContext(ctx, "SELECT "+visibleHostConnections+" FROM hosts h WHERE h.name=? AND report_visible_host(h.name)", after).Scan(&count)
 	if e == sql.ErrNoRows {
 		return 0, "", fmt.Errorf("invalid host cursor")
 	}
@@ -155,6 +171,10 @@ func Normalize(raw string) (string, string, error) {
 	return u.String(), host, nil
 }
 func Open(path string, partial bool) (*Store, error) {
+	return openReport(path, partial, "sqlite3")
+}
+
+func openReport(path string, partial bool, driver string) (*Store, error) {
 	var err error
 	path, err = filepath.Abs(path)
 	if err != nil {
@@ -173,12 +193,12 @@ func Open(path string, partial bool) (*Store, error) {
 	writer.Lock()
 	defer writer.Unlock()
 	u := url.URL{Scheme: "file", Path: path}
-	db, e := sql.Open("sqlite3", u.String()+"?_journal_mode=WAL&_busy_timeout=5000&_synchronous=FULL&_cache_size=-2048&_foreign_keys=on&_secure_delete=on")
+	db, e := sql.Open(driver, u.String()+"?_journal_mode=WAL&_busy_timeout=5000&_synchronous=FULL&_cache_size=-2048&_foreign_keys=on&_secure_delete=on")
 	if e != nil {
 		return nil, e
 	}
 	db.SetMaxOpenConns(4)
-	db.SetMaxIdleConns(1)
+	db.SetMaxIdleConns(4)
 	s := &Store{db: db, path: path, writer: writer, write: &writer.Mutex}
 	var version int
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
@@ -193,11 +213,19 @@ func Open(path string, partial bool) (*Store, error) {
 			db.Close()
 			return nil, e
 		}
+		if e = s.ensureHostIdentity(); e != nil {
+			db.Close()
+			return nil, e
+		}
 		if e = s.ensureSiteHosts(context.Background()); e != nil {
 			db.Close()
 			return nil, e
 		}
 		if e = s.ensureRepeatedPages(); e != nil {
+			db.Close()
+			return nil, e
+		}
+		if e = s.ensureTrapDecisions(); e != nil {
 			db.Close()
 			return nil, e
 		}
@@ -231,11 +259,19 @@ func Open(path string, partial bool) (*Store, error) {
 		db.Close()
 		return nil, e
 	}
+	if e = s.ensureHostIdentity(); e != nil {
+		db.Close()
+		return nil, e
+	}
 	if e = s.ensureSiteHosts(context.Background()); e != nil {
 		db.Close()
 		return nil, e
 	}
 	if e = s.ensureRepeatedPages(); e != nil {
+		db.Close()
+		return nil, e
+	}
+	if e = s.ensureTrapDecisions(); e != nil {
 		db.Close()
 		return nil, e
 	}
@@ -247,7 +283,17 @@ func Open(path string, partial bool) (*Store, error) {
 	return s, nil
 }
 func (s *Store) Close() error {
-	s.closeOnce.Do(func() { s.closeErr = s.db.Close(); releaseWriter(s.path, s.writer) })
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		s.write.Lock()
+		var markErr error
+		if mark := s.writer.checkpointMark; mark != nil && mark.owner == s.db {
+			markErr = s.releaseWALReadMarkLocked()
+		}
+		s.write.Unlock()
+		s.closeErr = errors.Join(markErr, s.db.Close())
+		releaseWriter(s.path, s.writer)
+	})
 	return s.closeErr
 }
 func hostID(ctx context.Context, tx *sql.Tx, name string, caches ...*writeCache) (int64, error) {
@@ -256,20 +302,39 @@ func hostID(ctx context.Context, tx *sql.Tx, name string, caches ...*writeCache)
 			return id, nil
 		}
 	}
-	if _, e := execWrite(ctx, tx, "INSERT OR IGNORE INTO hosts(name) VALUES(?)", caches, name); e != nil {
-		return 0, e
+	// A present name needs no speculative INSERT. Allocation is required only
+	// for a genuinely new host, and its watermark commits with that host.
+	var present int64
+	lookup, lookupErr := cachedStmt(ctx, tx, "SELECT id FROM hosts WHERE name=?", caches)
+	if lookupErr != nil {
+		return 0, lookupErr
 	}
-	var id int64
-	var e error
-	if len(caches) > 0 {
-		stmt, err := cachedStmt(ctx, tx, "SELECT id FROM hosts WHERE name=?", caches)
-		if err != nil {
-			return 0, err
+	lookupErr = lookup.QueryRowContext(ctx, name).Scan(&present)
+	if len(caches) == 0 {
+		lookup.Close()
+	}
+	if lookupErr != nil && lookupErr != sql.ErrNoRows {
+		return 0, lookupErr
+	}
+	if lookupErr == sql.ErrNoRows {
+		if _, e := execWrite(ctx, tx, `INSERT INTO hosts(id,name) SELECT 1+max(coalesce((SELECT CAST(value AS INTEGER) FROM progress WHERE key='host-id-high-water'),0),coalesce((SELECT max(id) FROM hosts),0)),?`, caches, name); e != nil {
+			return 0, e
 		}
-		e = stmt.QueryRowContext(ctx, name).Scan(&id)
-	} else {
-		e = tx.QueryRowContext(ctx, "SELECT id FROM hosts WHERE name=?", name).Scan(&id)
 	}
+	id := present
+	var e error
+	if lookupErr == sql.ErrNoRows {
+		if len(caches) > 0 {
+			stmt, err := cachedStmt(ctx, tx, "SELECT id FROM hosts WHERE name=?", caches)
+			if err != nil {
+				return 0, err
+			}
+			e = stmt.QueryRowContext(ctx, name).Scan(&id)
+		} else {
+			e = tx.QueryRowContext(ctx, "SELECT id FROM hosts WHERE name=?", name).Scan(&id)
+		}
+	}
+
 	if e == nil {
 		_, e = execWrite(ctx, tx, "INSERT OR IGNORE INTO site_hosts(host,site) VALUES(?,?)", caches, id, site.Key(name))
 	}
@@ -299,8 +364,13 @@ func recordNormalizedURL(ctx context.Context, tx *sql.Tx, uri, name string, rece
 	}
 	return id, e
 }
-func (s *Store) SetProtection(p *protection.Policy)             { s.policy = p }
-func (s *Store) Discover(ctx context.Context, urls []URL) error { return s.discover(ctx, urls, nil) }
+func (s *Store) SetProtection(p *protection.Policy) { s.policy = p }
+func (s *Store) Discover(ctx context.Context, urls []URL) error {
+	if writer := s.nativeURLWriter.Load(); writer != nil {
+		return writer.writer.Discover(ctx, urls)
+	}
+	return s.discover(ctx, urls, nil)
+}
 func (s *Store) discover(ctx context.Context, urls []URL, record *SavedRecord) error {
 	if e := s.policy.HealthError(); e != nil {
 		return e
@@ -346,6 +416,9 @@ func (s *Store) discover(ctx context.Context, urls []URL, record *SavedRecord) e
 		}
 		if e := s.policy.GuardMany(uris, func() error {
 			return s.batch(ctx, func(tx *sql.Tx) error {
+				if err := requireLegacyURLWrites(ctx, tx); err != nil {
+					return err
+				}
 				cache := newWriteCache()
 				defer cache.close()
 				origins := map[string]int64{}
@@ -411,8 +484,17 @@ func (s *Store) Response(ctx context.Context, uri string, status int) error {
 	if status < 100 || status > 599 {
 		return nil
 	}
+	if writer := s.nativeURLWriter.Load(); writer != nil {
+		return writer.writer.Response(ctx, uri, status)
+	}
 	return s.policy.Guard(uri, func() error {
-		return s.coalesced(ctx, func(tx *sql.Tx) error { _, e := recordURL(ctx, tx, uri, true); return e })
+		return s.coalesced(ctx, func(tx *sql.Tx) error {
+			if err := requireLegacyURLWrites(ctx, tx); err != nil {
+				return err
+			}
+			_, e := recordURL(ctx, tx, uri, true)
+			return e
+		})
 	})
 }
 func (s *Store) Counts(ctx context.Context) (Counts, error) {
@@ -444,13 +526,18 @@ func (s *Store) Search(ctx context.Context, q string, after string, limit int) (
 	if limit < 1 || limit > 100 {
 		limit = 20
 	}
+	reader, err := s.protectedReader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
 	query := `WITH matches AS MATERIALIZED (
- SELECT h.id,h.name,h.known,h.visited,` + hostConnections + ` AS connections
- FROM hosts h WHERE h.name>=? AND h.name<?
+ SELECT h.id,h.name,h.known,h.visited,` + visibleHostConnections + ` AS connections
+ FROM hosts h WHERE h.name>=? AND h.name<? AND report_visible_host(h.name)
  ) SELECT id,name,known,visited,connections FROM matches`
 	args := []interface{}{q, q + "\uffff"}
 	if after != "" {
-		count, name, e := s.searchCursor(ctx, after)
+		count, name, e := s.searchCursor(ctx, reader, after)
 		if e != nil {
 			return nil, e
 		}
@@ -459,7 +546,7 @@ func (s *Store) Search(ctx context.Context, q string, after string, limit int) (
 	}
 	query += " ORDER BY connections DESC,name ASC LIMIT ?"
 	args = append(args, limit)
-	rows, e := s.db.QueryContext(ctx, query, args...)
+	rows, e := reader.QueryContext(ctx, query, args...)
 
 	if e != nil {
 		return nil, e
@@ -474,7 +561,13 @@ func (s *Store) Search(ctx context.Context, q string, after string, limit int) (
 		h.Cursor = hostCursor(h)
 		out = append(out, h)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := reader.fence(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 func (s *Store) Backfilled(ctx context.Context) (bool, error) {
 	var b bool
@@ -528,6 +621,9 @@ func (s *Store) Import(ctx context.Context, events []Event) error {
 		}
 		if e := s.policy.GuardMany(uris, func() error {
 			return s.batch(ctx, func(tx *sql.Tx) error {
+				if err := requireLegacyURLWrites(ctx, tx); err != nil {
+					return err
+				}
 				cache := newWriteCache()
 				defer cache.close()
 				for _, v := range filtered {

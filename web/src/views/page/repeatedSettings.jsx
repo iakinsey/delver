@@ -78,11 +78,12 @@ export function ExpertRepeatedSettings({
 }) {
   const [draft, setDraft] = useState({}),
     [busy, setBusy] = useState(false);
-  let resources;
+  let resources, document;
   try {
+    document = JSON.parse(pipeline);
     resources =
-      JSON.parse(pipeline).resources?.filter(
-        (r) => r.type === "frontier_store",
+      document.resources?.filter(
+        (r) => r.type === "frontier_store" || r.type === "origin_frontier",
       ) || [];
   } catch {
     return null;
@@ -95,7 +96,12 @@ export function ExpertRepeatedSettings({
           <h3>{r.name}</h3>
           <RepeatedSettings
             custom
-            value={draft[r.name] ?? r.parameters?.repeated_pages}
+            value={
+              draft[r.name] ??
+              (r.type === "origin_frontier"
+                ? document.config?.repeated_pages
+                : r.parameters?.repeated_pages)
+            }
             onChange={(v) => setDraft((old) => ({ ...old, [r.name]: v }))}
           />
         </div>

@@ -76,3 +76,9 @@
 # Runnable standalone validation scripts.
 !scripts/*.py
 **/__pycache__/
+
+# Required dependency notices for isolated storage candidates.
+!frontiercodec/THIRD_PARTY_NOTICES.txt
+
+# Required notices for the retained embedded frontier dependencies.
+!originfrontier/THIRD_PARTY_NOTICES.txt

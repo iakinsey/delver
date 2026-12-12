@@ -18,6 +18,7 @@ export function RepeatedFamilies({
     [error, setError] = useState(""),
     [loadError, setLoadError] = useState(""),
     [busy, setBusy] = useState(false),
+    [pendingOperation, setPendingOperation] = useState(""),
     [operations, setOperations] = useState({}),
     [refresh, setRefresh] = useState(0);
   const data = { crawl_id: crawlId, run_id: runId };
@@ -35,6 +36,15 @@ export function RepeatedFamilies({
         if (live) {
           setView(v);
           setOperations(ops);
+          setPendingOperation((id) => {
+            const operation = Object.values(ops).find(
+              (value) => value.id === id,
+            );
+            return operation &&
+              !["accepted", "running"].includes(operation.state)
+              ? ""
+              : id;
+          });
           setLoadError("");
         }
       } catch (e) {
@@ -78,12 +88,19 @@ export function RepeatedFamilies({
     setBusy(true);
     setError("");
     try {
-      await crawlAPI(action, {
+      const operation = await crawlAPI(action, {
         ...data,
         id: uuid4(),
         revision,
         ...extra,
       });
+      if (operation?.id && ["accepted", "running"].includes(operation.state)) {
+        setPendingOperation(operation.id);
+        setOperations((previous) => ({
+          ...previous,
+          [operation.id]: operation,
+        }));
+      }
       setRefresh((n) => n + 1);
     } catch (e) {
       setError(e.message);
@@ -94,6 +111,10 @@ export function RepeatedFamilies({
   const jobs = Object.values(operations).filter((op) =>
     op.action?.startsWith("repeated_"),
   );
+  const mutationPending =
+    busy ||
+    Boolean(pendingOperation) ||
+    jobs.some((job) => job.state === "accepted" || job.state === "running");
   return (
     <details
       className="crawl-panel"
@@ -162,7 +183,7 @@ export function RepeatedFamilies({
                     {configuration && (
                       <button
                         type="button"
-                        disabled={busy}
+                        disabled={mutationPending}
                         onClick={() =>
                           command("repeated_override", {
                             family: f.id,
@@ -229,12 +250,7 @@ export function RepeatedFamilies({
           {configuration && (
             <button
               type="button"
-              disabled={
-                busy ||
-                jobs.some(
-                  (o) => o.state === "running" || o.state === "accepted",
-                )
-              }
+              disabled={mutationPending}
               onClick={() => command("repeated_analyze")}
             >
               Analyze stored results
@@ -252,7 +268,7 @@ export function RepeatedFamilies({
                 job.input && (
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={mutationPending}
                     onClick={() =>
                       command("repeated_override", {
                         family: job.input.family,
@@ -288,7 +304,7 @@ export function RepeatedFamilies({
                   !job.analysis.complete && (
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={mutationPending}
                       onClick={() =>
                         command("repeated_analyze", { resume: job.id })
                       }

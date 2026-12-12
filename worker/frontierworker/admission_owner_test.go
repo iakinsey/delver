@@ -62,3 +62,43 @@ func TestPublisherOwnedAdmissionPreservesDurableStaging(t *testing.T) {
 		})
 	}
 }
+
+func TestPublisherOwnedSeedAdmissionPreservesReplayAndRestart(t *testing.T) {
+	for _, connected := range []bool{false, true} {
+		t.Run(map[bool]string{false: "standalone", true: "connected"}[connected], func(t *testing.T) {
+			ctx := context.Background()
+			params := frontier.StoreParams{Path: filepath.Join(t.TempDir(), "frontier")}
+			s, err := frontier.OpenStore(params)
+			require.NoError(t, err)
+			a := &Admission{Store: s}
+			a.SetPublisherAdmission(connected)
+			body, err := json.Marshal(message.FetcherRequest{URI: "https://seed.test/"})
+			require.NoError(t, err)
+			delivery := types.Message{ID: "seed-delivery", Message: body}
+			_, err = a.OnMessageContext(ctx, delivery)
+			require.NoError(t, err)
+			counts, err := s.Counts()
+			require.NoError(t, err)
+			if connected {
+				require.EqualValues(t, 1, counts["deferred_discoveries"])
+				require.Zero(t, counts["admitted"])
+			} else {
+				require.Zero(t, counts["deferred_discoveries"])
+				require.EqualValues(t, 1, counts["admitted"])
+			}
+			require.NoError(t, s.Close())
+			s, err = frontier.OpenStore(params)
+			require.NoError(t, err)
+			defer s.Close()
+			a.Store = s
+			_, err = a.OnMessageContext(ctx, delivery)
+			require.NoError(t, err)
+			_, err = s.DrainDiscovery(ctx, 128)
+			require.NoError(t, err)
+			counts, err = s.Counts()
+			require.NoError(t, err)
+			require.EqualValues(t, 1, counts["admitted"])
+			require.Zero(t, counts["deferred_discoveries"])
+		})
+	}
+}

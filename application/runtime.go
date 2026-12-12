@@ -31,7 +31,35 @@ type RuntimeSnapshot struct {
 	Queues      map[string]int64            `json:"queues"`
 }
 
+// Optional native completion support leaves custom queue contracts unchanged.
+// Borrow the resource under the same lifetime guard used by maintenance.
+func (c *runtimeControl) unexcludedCompletionWork(ctx context.Context, name string) (known, pending bool, err error) {
+	c.storageMu.RLock()
+	defer c.storageMu.RUnlock()
+	c.mu.Lock()
+	var source interface{}
+	if c.prepared != nil {
+		source = c.prepared.resources[name]
+	}
+	c.mu.Unlock()
+	if native, ok := source.(interface {
+		HasUnexcludedWork(context.Context) (bool, error)
+	}); ok {
+		pending, err = native.HasUnexcludedWork(ctx)
+		return true, pending, err
+	}
+	return false, true, nil
+}
+
 func (c *runtimeControl) snapshot() RuntimeSnapshot {
+	return c.snapshotWithPressure(false)
+}
+
+func (c *runtimeControl) finalSnapshot() RuntimeSnapshot {
+	return c.snapshotWithPressure(true)
+}
+
+func (c *runtimeControl) snapshotWithPressure(final bool) RuntimeSnapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	result := RuntimeSnapshot{Frontier: map[string]int64{}, QueueStates: map[string]map[string]int64{}, Health: map[string]string{}, Workers: map[string]worker.Activity{}, Queues: map[string]int64{}}
@@ -40,6 +68,12 @@ func (c *runtimeControl) snapshot() RuntimeSnapshot {
 	}
 	if c.prepared.flow != nil {
 		snapshot := c.prepared.flow.Snapshot()
+		if final {
+			// The periodic sampler may have stopped before the last delivery
+			// released its inspection/origin ownership. Capture actual settled
+			// resource state without running another adaptive decision.
+			snapshot.Pressure = c.prepared.pressure()
+		}
 		result.Fetch = &snapshot
 	}
 	for name, manager := range c.prepared.workers {
@@ -61,7 +95,9 @@ func (c *runtimeControl) snapshot() RuntimeSnapshot {
 				result.Health[name] = err.Error()
 			} else {
 				result.QueueStates[name] = counts
-				if _, ok := resource.(frontier.FrontierStore); ok {
+				_, legacy := resource.(frontier.FrontierStore)
+				_, native := resource.(interface{ FrontierResource() })
+				if legacy || native {
 					for key, n := range counts {
 						result.Frontier[key] += n
 					}
@@ -160,6 +196,17 @@ func (c *runtimeControl) pause(ctx context.Context, paused bool) error {
 			return ctx.Err()
 		case <-ticker.C:
 		}
+	}
+	c.storageMu.RLock()
+	defer c.storageMu.RUnlock()
+	c.mu.Lock()
+	if c.prepared != prepared {
+		c.mu.Unlock()
+		return fmt.Errorf("runtime stopped while draining")
+	}
+	c.mu.Unlock()
+	if err := prepared.flushFinalRepeatedProjection(ctx); err != nil {
+		return err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()

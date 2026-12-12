@@ -173,6 +173,15 @@ for (const mode of ["fixed", "adaptive"])
         expect(metrics.active).toBeLessThanOrEqual(metrics.effective);
         expect(Number.isInteger(metrics.dispatch.host_deferred)).toBe(true);
         expect(metrics.dispatch.host_deferred).toBeGreaterThanOrEqual(0);
+        const fetchPanel = page.getByRole("region", {
+          name: "Fetch metrics",
+          exact: true,
+        });
+        await fetchPanel.locator("summary").click();
+        await expect(
+          fetchPanel.getByRole("columnheader", { name: "p99 ms", exact: true }),
+        ).toBeVisible();
+        expect(Number.isFinite(metrics.latencies.attempt.p99_ms)).toBe(true);
         await expect(page.getByText(/^Selection:/)).toContainText(
           "Host deferred:",
         );

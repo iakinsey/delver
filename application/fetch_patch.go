@@ -71,7 +71,7 @@ func patchFetch(raw json.RawMessage) (interface{}, error) {
 				params["accept_frontier_generations"] = true
 			}
 		}
-		if resource, ok := entry.(map[string]interface{}); ok && resource["type"] == "frontier_store" {
+		if resource, ok := entry.(map[string]interface{}); ok && (resource["type"] == "frontier_store" || resource["type"] == "origin_frontier" || resource["type"] == "origin_backlog") {
 			params, _ := resource["parameters"].(map[string]interface{})
 			if params == nil {
 				params = map[string]interface{}{}

@@ -3,14 +3,17 @@ package protection
 import (
 	"html"
 	"math/rand"
+	"regexp"
 	"strings"
 	"testing"
 
 	"golang.org/x/text/unicode/norm"
 )
 
+var legacyTagPattern = regexp.MustCompile(`<[^>]*>`)
+
 func legacyNormalizedText(s string) string {
-	s = tags.ReplaceAllString(s, " ")
+	s = legacyTagPattern.ReplaceAllString(s, " ")
 	s = html.UnescapeString(s)
 	s = strings.ToLower(norm.NFKC.String(s))
 	return strings.Join(strings.Fields(s), " ")

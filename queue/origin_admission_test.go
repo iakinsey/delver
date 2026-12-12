@@ -247,3 +247,45 @@ func TestPausedNativeQueueRetainsBacklogWithoutBlockingOtherCrawl(t *testing.T) 
 	require.Zero(t, q.Len())
 	require.Zero(t, c.Snapshot().Active)
 }
+
+func TestOriginEmptyPollingRetainsCursorAndFindsNextArrival(t *testing.T) {
+	q, err := NewCrawlQueue(CrawlQueueParams{Path: filepath.Join(t.TempDir(), "queue"), CrawlID: "empty", MaxAttempts: 3})
+	require.NoError(t, err)
+	s := q.(*crawlQueue)
+	defer s.Close()
+	p := flow.Default()
+	p.Mode = "fixed"
+	p.Concurrency = 4
+	p.Maximum = 4
+	c, err := flow.New(context.Background(), t.Name(), p, nil)
+	require.NoError(t, err)
+	defer c.Close()
+	s.SetOriginAdmission(c, 2, 16, 64)
+	first := crawlRequest(t, "http://first.test/")
+	require.NoError(t, q.Put(first, 0))
+	require.NoError(t, s.Prepare())
+	_, m, release, err := s.originCandidate(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, m)
+	require.NotNil(t, release)
+	require.Equal(t, first.ID, m.ID)
+	require.NoError(t, s.EndTransaction(*m, true))
+	release()
+	cursor := append([]byte(nil), s.originCursor...)
+	require.NotEmpty(t, cursor)
+	for i := 0; i < 5; i++ {
+		_, m, release, err = s.originCandidate(context.Background())
+		require.NoError(t, err)
+		require.Nil(t, m)
+		require.Nil(t, release)
+		require.Equal(t, cursor, s.originCursor)
+	}
+	next := crawlRequest(t, "http://next.test/")
+	require.NoError(t, q.Put(next, 0))
+	_, m, release, err = s.originCandidate(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, m)
+	require.NotNil(t, release)
+	defer release()
+	require.Equal(t, next.ID, m.ID)
+}

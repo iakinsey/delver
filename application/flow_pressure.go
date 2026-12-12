@@ -1,6 +1,7 @@
 package application
 
 import (
+	"github.com/iakinsey/delver/config"
 	"github.com/iakinsey/delver/flow"
 	"github.com/iakinsey/delver/frontier"
 	"os"
@@ -10,6 +11,39 @@ import (
 	"time"
 )
 
+// Follow the ordinary worker/queue routes so custom processing workers receive
+// the same downstream pressure accounting as built-ins. Fetch input is a
+// separate admission domain and must not block itself through this gate.
+func downstreamPressureQueues(workers []config.Worker) map[string]bool {
+	queues, fetchInputs := map[string]bool{}, map[string]bool{}
+	for _, w := range workers {
+		if w.Type == "http_fetcher" {
+			fetchInputs[w.Inbox] = true
+			if w.Outbox != "" {
+				queues[w.Outbox] = true
+			}
+		}
+		if w.Type == "composite_extractor" || w.Type == "frontier_accumulator" || w.Type == "jsonl_sink" || w.Type == "transformer" {
+			if w.Inbox != "" {
+				queues[w.Inbox] = true
+			}
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, w := range workers {
+			if queues[w.Inbox] && w.Outbox != "" && !fetchInputs[w.Outbox] && !queues[w.Outbox] {
+				queues[w.Outbox] = true
+				changed = true
+			}
+		}
+	}
+	for name := range fetchInputs {
+		delete(queues, name)
+	}
+	return queues
+}
+
 func (p *preparedApplication) pressure() flow.Pressure {
 	pressure := flow.Pressure{Queues: map[string]int64{}, OldestSeconds: map[string]float64{}, MemoryMB: flow.PressureMemoryMB()}
 	inspection := p.app.Config.HTTPClient.Protection.MemorySnapshot()
@@ -18,25 +52,25 @@ func (p *preparedApplication) pressure() flow.Pressure {
 	pressure.InspectionActive = inspection.Active
 	pressure.InspectionWaiters = inspection.Waiters
 	pressure.ResourceMetrics = map[string]map[string]int64{}
+	if p.reporting != nil {
+		pressure.ResourceMetrics["report"] = p.reporting.Performance()
+	}
 	for name, resource := range p.resources {
 		if source, ok := resource.(interface{ Performance() map[string]int64 }); ok {
 			pressure.ResourceMetrics[name] = source.Performance()
 		}
 	}
-	for _, w := range p.workerDefinitions() {
-		if w.Type != "composite_extractor" && w.Type != "frontier_accumulator" && w.Type != "jsonl_sink" && w.Type != "transformer" {
-			continue
-		}
-		resource := p.resources[w.Inbox]
+	for name := range downstreamPressureQueues(p.workerDefinitions()) {
+		resource := p.resources[name]
 		if q, ok := resource.(interface {
 			Pressure() (map[string]int64, float64, error)
 		}); ok {
 			counts, age, e := q.Pressure()
 			if e != nil {
-				pressure.Health = "queue unavailable: " + w.Inbox
+				pressure.Health = "queue unavailable: " + name
 			} else {
-				pressure.Queues[w.Inbox] = counts["pending"] + counts["leased"]
-				pressure.OldestSeconds[w.Inbox] = age
+				pressure.Queues[name] = counts["pending"] + counts["leased"]
+				pressure.OldestSeconds[name] = age
 			}
 			continue
 		}
@@ -45,9 +79,9 @@ func (p *preparedApplication) pressure() flow.Pressure {
 		}); ok {
 			counts, e := q.Counts()
 			if e != nil {
-				pressure.Health = "queue unavailable: " + w.Inbox
+				pressure.Health = "queue unavailable: " + name
 			} else {
-				pressure.Queues[w.Inbox] = counts["pending"] + counts["leased"]
+				pressure.Queues[name] = counts["pending"] + counts["leased"]
 			}
 		}
 	}
@@ -101,7 +135,9 @@ func (p *preparedApplication) pressure() flow.Pressure {
 	}
 
 	for _, resource := range p.resources {
-		if _, ok := resource.(frontier.FrontierStore); ok {
+		_, legacy := resource.(frontier.FrontierStore)
+		_, native := resource.(interface{ FrontierResource() })
+		if legacy || native {
 			if source, ok := resource.(interface {
 				Counts() (map[string]int64, error)
 			}); ok {

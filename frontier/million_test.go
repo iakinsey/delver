@@ -36,7 +36,7 @@ func millionURI(i int) string {
 func millionCandidate(t *testing.T, s *Store, uri string) Candidate {
 	t.Helper()
 	var c Candidate
-	require.NoError(t, s.db.View(func(tx *badger.Txn) error { return read(tx, "u/"+uri, &c) }))
+	require.NoError(t, s.db.View(func(tx *badger.Txn) error { return s.readCandidate(tx, uri, &c) }))
 	return c
 }
 func millionKeys(t *testing.T, s *Store, prefix string) int {
@@ -217,56 +217,74 @@ func TestFrontierMillionURLs(t *testing.T) {
 
 	// Verify bounded progress past cooling prefixes on the actual million-record
 	// indexes, without consuming requests or changing the lifecycle cohort.
-	for _, strategy := range []string{"breadth_first", "depth_first", "host_diverse", "adaptive"} {
-		prefixSize := 4096
-		if params.RepeatedPages != nil {
-			prefixSize += 128
-		} // Cover phase rounding in both priority lanes.
-		head, e := s.Candidates(ctx, strategy, "", prefixSize)
-		require.NoError(t, e)
-		require.Len(t, head, prefixSize)
-		hosts := map[string]bool{}
-		for _, c := range head {
-			hosts[c.Request.Host] = true
-		}
-		require.NoError(t, s.update(func(tx *badger.Txn) error {
-			for host := range hosts {
-				if e := write(tx, "cool/"+host, time.Now().Add(time.Hour).UnixNano()); e != nil {
-					return e
-				}
-			}
-			return nil
-		}))
-		cursor := ScanCursor{}
-		found := false
-		passes, inspected := 0, 0
-		started := time.Now()
-		for passes = 0; passes < n/4096+2; passes++ {
-			page, e := s.ScanCandidates(ctx, strategy, cursor, 4096)
+	coolingProbe := func() {
+		for _, strategy := range []string{"breadth_first", "depth_first", "host_diverse", "adaptive"} {
+			prefixSize := 4096
+			if params.RepeatedPages != nil {
+				prefixSize += 128
+			} // Cover phase rounding in both priority lanes.
+			head, e := s.Candidates(ctx, strategy, "", prefixSize)
 			require.NoError(t, e)
-			require.LessOrEqual(t, page.Inspected, 4096)
-			inspected += page.Inspected
-			if passes == 0 {
-				require.Empty(t, page.Candidates, "blocked prefix was not reproduced")
+			require.Len(t, head, prefixSize)
+			hosts := map[string]bool{}
+			for _, c := range head {
+				hosts[c.Request.Host] = true
 			}
-			if len(page.Candidates) > 0 {
-				found = true
-				break
-			}
-			require.False(t, page.Complete, "sweep missed eligible work")
-			cursor = page.Cursor
-		}
-		require.True(t, found, "ready work remained unreachable")
-		require.NoError(t, s.update(func(tx *badger.Txn) error {
-			for host := range hosts {
-				if e := tx.Delete([]byte("cool/" + host)); e != nil {
-					return e
+			mutateHosts := func(change func(*badger.Txn, string) error) {
+				batch := make([]string, 0, 128)
+				flush := func() {
+					require.NoError(t, s.update(func(tx *badger.Txn) error {
+						for _, host := range batch {
+							if e := change(tx, host); e != nil {
+								return e
+							}
+						}
+						return nil
+					}))
+					batch = batch[:0]
+				}
+				for host := range hosts {
+					batch = append(batch, host)
+					if len(batch) == 128 {
+						flush()
+					}
+				}
+				if len(batch) != 0 {
+					flush()
 				}
 			}
-			return nil
-		}))
-		emit("cooling_prefix_recovery", map[string]interface{}{"strategy": strategy, "passes": passes + 1, "inspected": inspected, "seconds": time.Since(started).Seconds()})
+			mutateHosts(func(tx *badger.Txn, host string) error {
+				return s.writeOriginCooldown(tx, host, time.Now().Add(time.Hour).UnixNano(), 2*time.Hour)
+			})
+			cursor := ScanCursor{}
+			found := false
+			passes, inspected := 0, 0
+			started := time.Now()
+			for passes = 0; passes < n/4096+2; passes++ {
+				page, e := s.ScanCandidates(ctx, strategy, cursor, 4096)
+				require.NoError(t, e)
+				require.LessOrEqual(t, page.Inspected, 4096)
+				inspected += page.Inspected
+				if passes == 0 {
+					if s.originCatalogSelected.Load() {
+						require.NotEmpty(t, page.Candidates, "origin directory walked cooling URL prefixes")
+					} else {
+						require.Empty(t, page.Candidates, "blocked prefix was not reproduced")
+					}
+				}
+				if len(page.Candidates) > 0 {
+					found = true
+					break
+				}
+				require.False(t, page.Complete, "sweep missed eligible work")
+				cursor = page.Cursor
+			}
+			require.True(t, found, "ready work remained unreachable")
+			mutateHosts(func(tx *badger.Txn, host string) error { return s.clearOriginCooldown(tx, host) })
+			emit("cooling_prefix_recovery", map[string]interface{}{"native": s.originCatalogSelected.Load(), "strategy": strategy, "passes": passes + 1, "inspected": inspected, "seconds": time.Since(started).Seconds()})
+		}
 	}
+	coolingProbe()
 	// Exercise staged admission against the actual million-record store without
 	// changing the lifecycle cohort. Full global capacity must be read-only;
 	// known URLs at full hosts must then clean up in bounded transactions.
@@ -322,6 +340,58 @@ func TestFrontierMillionURLs(t *testing.T) {
 	require.NoError(t, err)
 	emit("million_active_index_upgrade", map[string]interface{}{"reopen_seconds": time.Since(before).Seconds()})
 	probe("after_upgrade")
+	// Exercise the legacy rebuild above before migrating the same live cohort.
+	// The remaining lifecycle, crash, retention, purge and retry checks then run
+	// on the production origin-first selector. Legacy remains selectable.
+	if os.Getenv("DELVER_FRONTIER_LEGACY") != "1" {
+		beforeCounts, e := s.Counts()
+		require.NoError(t, e)
+		reopen := func() {
+			require.NoError(t, s.Close())
+			s = nil
+			s, err = OpenStore(params)
+			require.NoError(t, err)
+		}
+		for pass := 0; ; pass++ {
+			state, e := s.PrepareOriginCatalog(ctx, 128)
+			require.NoError(t, e)
+			if pass == 16 {
+				reopen()
+			}
+			if state.Phase == "ready" {
+				break
+			}
+		}
+		for pass := 0; ; pass++ {
+			state, e := s.VerifyOriginCatalog(ctx, 128)
+			require.NoError(t, e)
+			if pass == 16 {
+				reopen()
+			}
+			if state.Verified {
+				break
+			}
+		}
+		require.NoError(t, s.ActivateOriginCatalog(ctx, func() error { return nil }))
+		for pass := 0; ; pass++ {
+			state, e := s.CompactOriginCatalog(ctx, 128)
+			require.NoError(t, e)
+			if pass == 16 {
+				reopen()
+			}
+			if state.Compacted {
+				break
+			}
+		}
+		afterCounts, e := s.Counts()
+		require.NoError(t, e)
+		require.Equal(t, beforeCounts, afterCounts)
+		require.Zero(t, millionKeys(t, s, "u/"))
+		require.Equal(t, n, millionKeys(t, s, "mc/url/"))
+		emit("origin_index_upgrade", map[string]interface{}{"native": true})
+		probe("origin_active")
+		coolingProbe()
+	}
 	// Run 90% of admitted URLs through real reservation/publication/outcome APIs.
 	// Keep retry-wait records alive while building a large terminal history.
 	target := n * 9 / 10
@@ -461,7 +531,11 @@ func TestFrontierMillionURLs(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(0), counts["retry_pending"])
 	require.Equal(t, int64(n+100-terminal-purgedActive), counts["pending_and_active"])
-	require.Equal(t, n+100-terminal-purgedActive, millionKeys(t, s, "u/"))
+	prefix := "u/"
+	if s.originCatalogSelected.Load() {
+		prefix = "mc/url/"
+	}
+	require.Equal(t, n+100-terminal-purgedActive, millionKeys(t, s, prefix))
 	require.Zero(t, millionKeys(t, s, "e/"))
 	after, _, err := s.Pending(ctx, cursor, 128)
 	require.NoError(t, err)

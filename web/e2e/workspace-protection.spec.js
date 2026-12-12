@@ -668,9 +668,14 @@ test.describe("workspace protection", () => {
             })
           ).snapshot.id,
         ).toBe(full.id);
-        expect(
-          (await api(request, "report", { crawl_id: record.id })).counts,
-        ).toEqual(countsBefore);
+        const restoredCounts = (
+          await api(request, "report", { crawl_id: record.id })
+        ).counts;
+        const { revision: beforeRevision, ...beforeTotals } = countsBefore;
+        const { revision: restoredRevision, ...restoredTotals } =
+          restoredCounts;
+        expect(restoredTotals).toEqual(beforeTotals);
+        expect(restoredRevision).toBeGreaterThan(beforeRevision);
       } else {
         await expect(page.locator(".crawl-state")).toHaveText(
           /completed|stopped/,

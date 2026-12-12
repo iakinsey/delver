@@ -35,7 +35,7 @@ func patchRepeatedPages(raw json.RawMessage) (interface{}, error) {
 	found := map[string]bool{}
 	for _, entry := range resources {
 		resource, ok := entry.(map[string]interface{})
-		if !ok || resource["type"] != "frontier_store" {
+		if !ok || resource["type"] != "frontier_store" && resource["type"] != "origin_frontier" {
 			continue
 		}
 		name, _ := resource["name"].(string)
@@ -45,6 +45,16 @@ func patchRepeatedPages(raw json.RawMessage) (interface{}, error) {
 		}
 		if err := budget.Validate(); err != nil {
 			return nil, err
+		}
+		if resource["type"] == "origin_frontier" {
+			configuration, _ := document["config"].(map[string]interface{})
+			if configuration == nil {
+				configuration = map[string]interface{}{}
+				document["config"] = configuration
+			}
+			configuration["repeated_pages"] = budget
+			found[name] = true
+			continue
 		}
 		params, _ := resource["parameters"].(map[string]interface{})
 		if params == nil {

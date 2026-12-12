@@ -59,6 +59,10 @@ func TestWaitingWritesCommitBeforeAcknowledgmentAndIsolateErrors(t *testing.T) {
 	if e != nil || c.Visited != 32 {
 		t.Fatal(c, e)
 	}
+	performance := s.CommitPerformance()
+	if performance["report_coalesced_commit_attempts"] != 2 || performance["report_coalesced_committed_calls"] != 32 {
+		t.Fatal("shared commit counted as per-caller syncs", performance)
+	}
 	sentinel := errors.New("controlled statement failure")
 	if e = s.coalesced(context.Background(), func(tx *sql.Tx) error {
 		_, e := recordURL(context.Background(), tx, "http://fixture.invalid/rollback", true)
@@ -81,5 +85,64 @@ func TestWaitingWritesCommitBeforeAcknowledgmentAndIsolateErrors(t *testing.T) {
 	c, _ = s.Counts(context.Background())
 	if c.Visited != 32 {
 		t.Fatal(c)
+	}
+}
+
+func TestCommitTimingAcknowledgesOnlyCompletedCommitAttempts(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "report.db"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	calls := 0
+	observe := func(d time.Duration) {
+		if d <= 0 {
+			t.Error("nonpositive commit timing")
+		}
+		calls++
+	}
+	if err = s.coalescedCommitObserved(ctx, func(tx *sql.Tx) error { _, e := recordURL(ctx, tx, "https://timing.test/", true); return e }, observe); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatal("missing commit observation before acknowledgment", calls)
+	}
+	sentinel := errors.New("controlled rollback")
+	if err = s.coalescedCommitObserved(ctx, func(tx *sql.Tx) error {
+		_, e := recordURL(ctx, tx, "https://timing.test/rollback", true)
+		if e != nil {
+			return e
+		}
+		return sentinel
+	}, observe); !errors.Is(err, sentinel) {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatal("rollback reported as commit", calls)
+	}
+	counts, err := s.Counts(ctx)
+	if err != nil || counts.Visited != 1 {
+		t.Fatal(counts, err)
+	}
+	if performance := s.CommitPerformance(); performance["report_coalesced_commit_attempts"] != 1 || performance["report_coalesced_committed_calls"] != 1 {
+		t.Fatal("rolled-back statement counted as a committed call", performance)
+	}
+}
+
+func TestCommitPerformanceSeparatesFailedCommitFromAcknowledgment(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "report.db"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	err = s.coalesced(context.Background(), func(tx *sql.Tx) error {
+		return tx.Rollback() // deterministic closed-transaction commit failure
+	})
+	if !errors.Is(err, sql.ErrTxDone) {
+		t.Fatal("failed commit was acknowledged", err)
+	}
+	if performance := s.CommitPerformance(); performance["report_coalesced_commit_attempts"] != 1 || performance["report_coalesced_committed_calls"] != 0 {
+		t.Fatal("failed commit reported as durable progress", performance)
 	}
 }

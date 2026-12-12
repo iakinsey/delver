@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/dgraph-io/badger/v3"
+	"github.com/iakinsey/delver/frontiermodel"
 	"github.com/iakinsey/delver/protection"
 	"github.com/iakinsey/delver/repetition"
 	"github.com/iakinsey/delver/trap"
@@ -29,6 +30,7 @@ var ErrDispatchBudget = errors.New("request budget reached")
 var ErrRejected = errors.New("frontier admission budget exceeded")
 var ErrCapacity = errors.New("frontier capacity reached")
 var ErrCooling = errors.New("origin cooling")
+var ErrStaleCandidate = errors.New("candidate unavailable")
 var ErrTrapExcluded = errors.New("site excluded as crawler trap")
 
 type StoreParams struct {
@@ -50,19 +52,8 @@ type StoreParams struct {
 	Retention           Retention            `json:"retention"`
 	MaxPending          int                  `json:"max_pending"`
 }
-type Candidate struct {
-	Repeated        bool                   `json:"repeated,omitempty"`
-	NormalPinned    bool                   `json:"normal_pinned,omitempty"`
-	Origins         []int64                `json:"origins,omitempty"`
-	ExclusionPolicy string                 `json:"exclusion_policy,omitempty"`
-	NextAttempt     int64                  `json:"next_attempt,omitempty"`
-	LastFailure     string                 `json:"last_failure,omitempty"`
-	Discovered      int64                  `json:"discovered"`
-	Request         message.FetcherRequest `json:"request"`
-	State           string                 `json:"state"`
-	Sequence        int64                  `json:"sequence"`
-	Terminal        int64                  `json:"terminal,omitempty"`
-}
+type Candidate = frontiermodel.Candidate
+
 type RewardPolicy interface {
 	Reward(message.FetcherResponse, bool) float64
 }
@@ -80,57 +71,60 @@ func (HTMLReward) Reward(r message.FetcherResponse, unique bool) float64 {
 }
 
 type Store struct {
-	closed           atomic.Bool
-	maintenanceMu    sync.Mutex
-	gcMu             sync.Mutex
-	gcStateMu        sync.Mutex
-	gcState          ReclamationStats
-	nextRetention    time.Time
-	policy           *protection.Policy
-	exclusionPolicy  string
-	hasRepeated      atomic.Bool
-	repeatedEpoch    string
-	repeatedScanStep atomic.Uint64
-	controller       atomic.Value
-	RewardPolicy     RewardPolicy
-	patterns         map[string]*regexp.Regexp
-	db               *badger.DB
-	mu               sync.Mutex
-	params           StoreParams
-	healthMu         sync.Mutex
-	lastError        string
+	migrationOnly          bool
+	originViews            originReadViews
+	clock                  func() time.Time
+	identifier             func() types.UUID
+	closed                 atomic.Bool
+	originCatalogEnabled   atomic.Bool
+	originCatalogSelected  atomic.Bool
+	originCatalogRestoring atomic.Bool
+	evidenceOwnerEnabled   atomic.Bool
+	maintenanceMu          sync.Mutex
+	gcMu                   sync.Mutex
+	gcStateMu              sync.Mutex
+	gcState                ReclamationStats
+	nextRetention          time.Time
+	policy                 *protection.Policy
+	exclusionPolicy        string
+	hasRepeated            atomic.Bool
+	repeatedEpoch          string
+	repeatedScanStep       atomic.Uint64
+	controller             atomic.Value
+	RewardPolicy           RewardPolicy
+	patterns               map[string]*regexp.Regexp
+	db                     *badger.DB
+	mu                     sync.Mutex
+	trapMu                 sync.Mutex
+	indexSpans             schedulingSpanCache
+	params                 StoreParams
+	healthMu               sync.Mutex
+	lastError              string
 }
 
-func Normalize(raw, base string) (string, error) {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return "", err
+// Tests and recorded replays inject this clock before using a store. Runtime
+// constructors leave it unset; elapsed-time diagnostics always use real time.
+func (s *Store) clockNow() time.Time {
+	if s.clock != nil {
+		return s.clock()
 	}
-	if base != "" {
-		b, e := url.Parse(base)
-		if e != nil {
-			return "", e
-		}
-		u = b.ResolveReference(u)
-	}
-	u.Scheme = strings.ToLower(u.Scheme)
-	u.Host = strings.ToLower(u.Host)
-	u.Fragment = ""
-	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
-		return "", fmt.Errorf("invalid crawl URL")
-	}
-	if (u.Scheme == "http" && u.Port() == "80") || (u.Scheme == "https" && u.Port() == "443") {
-		u.Host = u.Hostname()
-		if strings.Contains(u.Host, ":") {
-			u.Host = "[" + u.Host + "]"
-		}
-	}
-	if u.Path == "" {
-		u.Path = "/"
-	}
-	return u.String(), nil
+	return time.Now()
 }
+
+func (s *Store) nextRequestID() types.UUID {
+	if s.identifier != nil {
+		return s.identifier()
+	}
+	return types.NewV4()
+}
+
+func Normalize(raw, base string) (string, error) { return frontiermodel.Normalize(raw, base) }
+
 func OpenStore(p StoreParams) (*Store, error) {
+	return openStore(p, true)
+}
+
+func openStore(p StoreParams, initialize bool) (*Store, error) {
 	if e := p.Reclamation.Resolve(); e != nil {
 		return nil, e
 	}
@@ -206,23 +200,59 @@ func OpenStore(p StoreParams) (*Store, error) {
 	policy := append([]string(nil), p.ExcludedExtensions...)
 	sort.Strings(policy)
 	policyID := sha256.Sum256([]byte(strings.Join(policy, ",")))
-	store := &Store{db: db, params: p, patterns: patterns, RewardPolicy: HTMLReward{}, exclusionPolicy: fmt.Sprintf("%x", policyID)}
+	store := &Store{db: db, params: p, patterns: patterns, RewardPolicy: HTMLReward{}, exclusionPolicy: fmt.Sprintf("%x", policyID), migrationOnly: !initialize}
+	opened := false
+	defer func() {
+		if !opened {
+			store.closeOriginReadViews()
+			_ = db.Close()
+		}
+	}()
+
+	if err := db.View(func(tx *badger.Txn) error {
+		state, e := readOriginCatalogMigration(tx)
+		if e == nil && state.Primary && !state.Selected {
+			return fmt.Errorf("canonical frontier requires an active selector")
+		}
+		if e == nil && state.Selected && (!state.Verified || state.Phase != "ready" && state.Phase != "restoring") {
+			return fmt.Errorf("invalid origin catalog activation checkpoint")
+		}
+		store.originCatalogEnabled.Store(state.Version != 0)
+		store.originCatalogSelected.Store(state.Selected)
+		store.originCatalogRestoring.Store(state.Phase == "restoring" || state.Phase == "retiring")
+		return e
+	}); err != nil {
+		return nil, err
+	}
+	if !initialize {
+		// The old database is a cold migration source, never an active
+		// selector. Do not rebuild its scheduling indexes or start routing.
+		store.repeatedEpoch = repeatedSettingsEpoch(store.repeatedSettings())
+		var routing RepeatedRouting
+		if err := db.View(func(tx *badger.Txn) error { return repeatedRead(tx, "repeated/routing", &routing) }); err != nil {
+			return nil, err
+		}
+		store.hasRepeated.Store(routing.Format != 0)
+		opened = true
+		return store, nil
+	}
 	if err := store.ensureSiteIndexes(); err != nil {
-		db.Close()
 		return nil, err
 	}
 	if err := store.ensureSiteRewards(); err != nil {
-		db.Close()
 		return nil, err
 	}
 	if err := store.ensureFreshIndexes(); err != nil {
-		db.Close()
 		return nil, err
 	}
 	if err := store.initializeRepeated(); err != nil {
-		db.Close()
 		return nil, err
 	}
+	if err := store.rebuildSchedulingSpans(context.Background()); err != nil {
+		return nil, err
+	}
+	store.refreshOriginReadView()
+	opened = true
 	return store, nil
 }
 func (s *Store) SetProtection(p *protection.Policy) { s.policy = p }
@@ -236,14 +266,22 @@ func (s *Store) Close() error {
 	defer s.gcMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closeOriginReadViews()
 	return s.db.Close()
 }
-func read(tx *badger.Txn, key string, v interface{}) error {
+func readStored(tx *badger.Txn, key string, v interface{}) error {
 	item, err := tx.Get([]byte(key))
 	if err != nil {
 		return err
 	}
 	return item.Value(func(b []byte) error {
+		if f, ok := v.(*TrapFamily); ok && strings.HasPrefix(key, "trap/family/") && compactTrapEncoding(b) {
+			decoded, err := decodeCompactTrapFamily(b)
+			if err == nil {
+				*f = decoded
+			}
+			return err
+		}
 		raw, e := decodeStored(key, b)
 		if e != nil {
 			return e
@@ -289,7 +327,7 @@ func (s *Store) DispatchedRequest(uri string) (message.FetcherRequest, bool, err
 	}
 	err = s.view(func(tx *badger.Txn) error {
 		var c Candidate
-		if err := read(tx, "u/"+uri, &c); err == badger.ErrKeyNotFound {
+		if err := s.readCandidate(tx, uri, &c); err == badger.ErrKeyNotFound {
 			return nil
 		} else if err != nil {
 			return err
@@ -324,11 +362,27 @@ func (s *Store) admit(ctx context.Context, r message.FetcherRequest) (used bool,
 		return false, e
 	}
 	r.URI = uri
-	err = s.policy.Guard(uri, func() error { used, err = s.admitGuarded(ctx, r); return err })
-	if errors.Is(err, protection.ErrBlocked) {
-		return false, nil
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		refs, e := s.admissionReferences(&r)
+		if e != nil {
+			return false, e
+		}
+		err = s.policy.GuardMany(refs, func() error { used, err = s.admitGuarded(ctx, r); return err })
+		if !errors.Is(err, protection.ErrBlocked) {
+			return used, err
+		}
+		if e := s.policy.Check(uri); e != nil {
+			if errors.Is(e, protection.ErrBlocked) {
+				return false, nil
+			}
+			return false, e
+		}
+		// Only a source/root changed while registering the write. Strip it and
+		// retry; the eligible destination must not be discarded.
 	}
-	return used, err
 }
 func (s *Store) admitGuarded(ctx context.Context, r message.FetcherRequest) (bool, error) {
 	if err := ctx.Err(); err != nil {
@@ -364,7 +418,7 @@ func (s *Store) admitTx(tx *badger.Txn, r message.FetcherRequest, usedSlot *bool
 		return ErrTrapExcluded
 	}
 	var existing Candidate
-	if e := read(tx, "u/"+uri, &existing); e == nil {
+	if e := s.readCandidate(tx, uri, &existing); e == nil {
 		if err := s.updateRepeatedCandidate(tx, &existing, r.Origin, caches...); err != nil {
 			return err
 		}
@@ -379,7 +433,7 @@ func (s *Store) admitTx(tx *badger.Txn, r message.FetcherRequest, usedSlot *bool
 			existing.Request.Hops = r.Hops
 			existing.Request.ScopeRoot = r.ScopeRoot
 			existing.Request.Origin = r.Origin
-			return write(tx, "u/"+uri, existing)
+			return s.writeCandidate(tx, existing)
 		}
 		if existing.State == "reserved" {
 			if err := tx.Delete([]byte(fmt.Sprintf("reserved/%020d/%s", existing.Sequence, existing.Request.URI))); err != nil {
@@ -389,7 +443,7 @@ func (s *Store) admitTx(tx *badger.Txn, r message.FetcherRequest, usedSlot *bool
 				return err
 			}
 		}
-		if err := schedule(tx, existing, true); err != nil {
+		if err := s.schedule(tx, existing, true); err != nil {
 			return err
 		}
 		if existing.Terminal != 0 {
@@ -432,13 +486,13 @@ func (s *Store) admitTx(tx *badger.Txn, r message.FetcherRequest, usedSlot *bool
 			existing.Request.URI = uri
 			existing.Request.Host = host
 			existing.Request.Protocol = types.ProtocolHTTP
-			existing.Request.RequestID = types.NewV4()
+			existing.Request.RequestID = s.nextRequestID()
 			existing.Request.FrontierGeneration = existing.Request.RequestID
 			existing.Request.Attempt = 0
 			existing.ExclusionPolicy = ""
 			existing.LastFailure = ""
 			existing.NextAttempt = 0
-			existing.Discovered = time.Now().UnixNano()
+			existing.Discovered = s.clockNow().UnixNano()
 		}
 		existing.Request.Depth = r.Depth
 		existing.Request.Hops = r.Hops
@@ -451,10 +505,10 @@ func (s *Store) admitTx(tx *badger.Txn, r message.FetcherRequest, usedSlot *bool
 			}
 			existing.Repeated = repeated
 		}
-		if err := write(tx, "u/"+uri, existing); err != nil {
+		if err := s.writeCandidate(tx, existing); err != nil {
 			return err
 		}
-		if err := schedule(tx, existing, false); err != nil {
+		if err := s.schedule(tx, existing, false); err != nil {
 			return err
 		}
 		return write(tx, index(existing), uri)
@@ -496,7 +550,7 @@ func (s *Store) admitTx(tx *badger.Txn, r message.FetcherRequest, usedSlot *bool
 	}
 	seq++
 	if r.RequestID == "" {
-		r.RequestID = types.NewV4()
+		r.RequestID = s.nextRequestID()
 	}
 	r.FrontierGeneration = r.RequestID
 	u, _ = url.Parse(uri)
@@ -512,7 +566,7 @@ func (s *Store) admitTx(tx *badger.Txn, r message.FetcherRequest, usedSlot *bool
 	if err := write(tx, "site_pending/"+util.SiteKey(r.Host), originCount+1); err != nil {
 		return err
 	}
-	c := Candidate{Request: r, State: "pending", Sequence: seq, Discovered: time.Now().UnixNano()}
+	c := Candidate{Request: r, State: "pending", Sequence: seq, Discovered: s.clockNow().UnixNano()}
 	if s.hasRepeated.Load() {
 		c.NormalPinned = r.Origin == ""
 		repeated, err := s.candidateRepeated(tx, c, caches...)
@@ -521,10 +575,10 @@ func (s *Store) admitTx(tx *badger.Txn, r message.FetcherRequest, usedSlot *bool
 		}
 		c.Repeated = repeated
 	}
-	if err := write(tx, "u/"+uri, c); err != nil {
+	if err := s.writeCandidate(tx, c); err != nil {
 		return err
 	}
-	if err := schedule(tx, c, false); err != nil {
+	if err := s.schedule(tx, c, false); err != nil {
 		return err
 	}
 	if err := write(tx, index(c), uri); err != nil {
@@ -566,7 +620,7 @@ func (s *Store) Pending(ctx context.Context, after string, limit int) ([]Candida
 				return err
 			}
 			var c Candidate
-			if err := read(tx, "u/"+uri, &c); err != nil {
+			if err := s.readCandidate(tx, uri, &c); err != nil {
 				return err
 			}
 			out = append(out, c)
@@ -592,11 +646,14 @@ func (s *Store) Reserve(ctx context.Context, c Candidate) (Candidate, error) {
 }
 
 func (s *Store) reserveTx(tx *badger.Txn, c *Candidate) error {
-	if err := read(tx, "u/"+c.Request.URI, c); err != nil {
+	if err := s.readCandidate(tx, c.Request.URI, c); err != nil {
+		if errors.Is(err, badger.ErrKeyNotFound) {
+			return ErrStaleCandidate
+		}
 		return err
 	}
 	if c.State != "pending" && c.State != "reserved" {
-		return fmt.Errorf("candidate unavailable")
+		return ErrStaleCandidate
 	}
 	if s.trapBlocked(tx, c.Request.URI) {
 		return ErrTrapExcluded
@@ -613,7 +670,7 @@ func (s *Store) reserveTx(tx *badger.Txn, c *Candidate) error {
 		if e := read(tx, "cool/"+c.Request.Host, &next); e != nil && e != badger.ErrKeyNotFound {
 			return e
 		}
-		if next > time.Now().UnixNano() {
+		if next > s.clockNow().UnixNano() {
 			return ErrCooling
 		}
 		delay := time.Duration(s.params.OriginDelay)
@@ -624,7 +681,7 @@ func (s *Store) reserveTx(tx *badger.Txn, c *Candidate) error {
 				delay = p.ProbeInterval.Value()
 			}
 		}
-		if err := writeTTL(tx, "cool/"+c.Request.Host, time.Now().Add(delay).UnixNano(), delay+time.Second); err != nil {
+		if err := s.writeOriginCooldown(tx, c.Request.Host, s.clockNow().Add(delay).UnixNano(), delay+time.Second); err != nil {
 			return err
 		}
 	}
@@ -640,7 +697,7 @@ func (s *Store) reserveTx(tx *badger.Txn, c *Candidate) error {
 		}
 	}
 	c.State = "reserved"
-	return write(tx, "u/"+c.Request.URI, c)
+	return s.writeCandidate(tx, *c)
 }
 
 func (s *Store) Published(c Candidate) error {
@@ -659,7 +716,7 @@ func (s *Store) Published(c Candidate) error {
 }
 func (s *Store) publishedTx(tx *badger.Txn, c Candidate) error {
 	var current Candidate
-	if err := read(tx, "u/"+c.Request.URI, &current); err != nil {
+	if err := s.readCandidate(tx, c.Request.URI, &current); err != nil {
 		if err == badger.ErrKeyNotFound && errors.Is(s.policy.Check(c.Request.URI), protection.ErrBlocked) {
 			return nil
 		}
@@ -680,13 +737,65 @@ func (s *Store) publishedTx(tx *badger.Txn, c Candidate) error {
 			return err
 		}
 	}
-	if err := schedule(tx, current, true); err != nil {
+	if err := s.schedule(tx, current, true); err != nil {
 		return err
 	}
 	if err := tx.Delete([]byte(index(current))); err != nil {
 		return err
 	}
-	return write(tx, "u/"+current.Request.URI, current)
+	return s.writeCandidate(tx, current)
+}
+
+// recordOutcomeMetricsTx is shared by the legacy outcome transaction and the
+// isolated sharded URL owner. It changes no URL lifecycle or queue ownership.
+func (s *Store) recordOutcomeMetricsTx(tx *badger.Txn, uri string, host string, r message.FetcherResponse) error {
+	var score rewardStats
+	if err := read(tx, "site_reward/"+util.SiteKey(host), &score); err != nil && err != badger.ErrKeyNotFound {
+		return err
+	}
+	reward := 0.0
+	if r.Success && r.HTTPCode >= 200 && r.HTTPCode < 300 && r.ContentMD5 != "" {
+		html := false
+		for key, values := range r.Header {
+			if strings.EqualFold(key, "Content-Type") {
+				for _, v := range values {
+					if strings.Contains(strings.ToLower(v), "text/html") {
+						html = true
+					}
+				}
+			}
+		}
+		if html {
+			if _, e := tx.Get([]byte("hash/" + r.ContentMD5)); e == badger.ErrKeyNotFound {
+				reward = 1
+				if err := increment(tx, "meta/unique_html", 1); err != nil {
+					return err
+				}
+				entry := badger.NewEntry([]byte("hash/"+r.ContentMD5), nil)
+				if s.params.Retention.DedupFor != 0 {
+					entry = entry.WithTTL(time.Duration(s.params.Retention.DedupFor))
+				}
+				if err := tx.SetEntry(entry); err != nil {
+					return err
+				}
+			} else if e != nil {
+				return e
+			}
+			score.LastHash = r.ContentMD5
+		}
+	}
+	policy := s.RewardPolicy
+	if policy == nil {
+		policy = HTMLReward{}
+	}
+	score.Value = 0.8*score.Value + 0.2*policy.Reward(r, reward > 0)
+	if err := writeTTL(tx, "site_reward/"+util.SiteKey(host), score, time.Duration(s.params.Retention.DedupFor)); err != nil {
+		return err
+	}
+	if err := increment(tx, "meta/outcomes", 1); err != nil {
+		return err
+	}
+	return nil
 }
 
 func expiry(t int64, kind, uri string) string { return fmt.Sprintf("e/%020d/%s/%s", t, kind, uri) }
@@ -694,152 +803,112 @@ func (s *Store) Outcome(r message.FetcherResponse) error {
 	return s.outcome(r, nil)
 }
 func (s *Store) outcome(r message.FetcherResponse, observation func(*badger.Txn) error) error {
-	if r.FailureClass == "excluded" {
-		r.Retryable = false
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	uri, err := Normalize(r.URI, "")
 	if err != nil {
 		return err
 	}
-	return s.update(func(tx *badger.Txn) error {
-		var c Candidate
-		if e := read(tx, "u/"+uri, &c); e == badger.ErrKeyNotFound {
-			return nil
-		} else if e != nil {
-			return e
-		}
-		if c.State == "retry_wait" {
-			return nil
-		}
-		if c.Terminal != 0 || c.Request.RequestID != r.RequestID || c.Request.BetterTraversalThan(r.FetcherRequest) {
-			return nil
-		}
-		if c.State == "reserved" {
-			if err := tx.Delete([]byte(fmt.Sprintf("reserved/%020d/%s", c.Sequence, c.Request.URI))); err != nil {
-				return err
-			}
-			if err := increment(tx, "meta/reserved", -1); err != nil {
-				return err
-			}
-			// A fetch can finish before its publisher records the queue write.
-			// Whichever callback first leaves reserved owns this fresh turn.
-			if s.hasRepeated.Load() && c.Request.Attempt == 0 {
-				if err := increment(tx, "repeated/dispatch_step", 1); err != nil {
-					return err
-				}
-			}
-		}
-		if retried, err := s.scheduleRetry(tx, &c, r); err != nil || retried {
+	return s.update(func(tx *badger.Txn) error { return s.outcomeTx(tx, uri, r, observation) })
+}
+
+// outcomeTx shares the existing transition with native analysis commits.
+func (s *Store) outcomeTx(tx *badger.Txn, uri string, r message.FetcherResponse, observation func(*badger.Txn) error) error {
+	if r.FailureClass == "excluded" {
+		r.Retryable = false
+	}
+	var c Candidate
+	if e := s.readCandidate(tx, uri, &c); e == badger.ErrKeyNotFound {
+		return nil
+	} else if e != nil {
+		return e
+	}
+	if c.State == "retry_wait" {
+		return nil
+	}
+	if c.Terminal != 0 || c.Request.RequestID != r.RequestID || c.Request.BetterTraversalThan(r.FetcherRequest) {
+		return nil
+	}
+	if c.State == "reserved" {
+		if err := tx.Delete([]byte(fmt.Sprintf("reserved/%020d/%s", c.Sequence, c.Request.URI))); err != nil {
 			return err
 		}
-		var originCount int
-		if err := read(tx, "site_pending/"+util.SiteKey(c.Request.Host), &originCount); err != nil {
+		if err := increment(tx, "meta/reserved", -1); err != nil {
 			return err
 		}
-		var countErr error
-		if originCount <= 1 {
-			countErr = tx.Delete([]byte("site_pending/" + util.SiteKey(c.Request.Host)))
-		} else {
-			countErr = write(tx, "site_pending/"+util.SiteKey(c.Request.Host), originCount-1)
-		}
-		if err := countErr; err != nil {
-			return err
-		}
-		var score rewardStats
-		if err := read(tx, "site_reward/"+util.SiteKey(c.Request.Host), &score); err != nil && err != badger.ErrKeyNotFound {
-			return err
-		}
-		reward := 0.0
-		if r.Success && r.HTTPCode >= 200 && r.HTTPCode < 300 && r.ContentMD5 != "" {
-			html := false
-			for key, values := range r.Header {
-				if strings.EqualFold(key, "Content-Type") {
-					for _, v := range values {
-						if strings.Contains(strings.ToLower(v), "text/html") {
-							html = true
-						}
-					}
-				}
-			}
-			if html {
-				if _, e := tx.Get([]byte("hash/" + r.ContentMD5)); e == badger.ErrKeyNotFound {
-					reward = 1
-					if err := increment(tx, "meta/unique_html", 1); err != nil {
-						return err
-					}
-					entry := badger.NewEntry([]byte("hash/"+r.ContentMD5), nil)
-					if s.params.Retention.DedupFor != 0 {
-						entry = entry.WithTTL(time.Duration(s.params.Retention.DedupFor))
-					}
-					if err := tx.SetEntry(entry); err != nil {
-						return err
-					}
-				} else if e != nil {
-					return e
-				}
-				score.LastHash = r.ContentMD5
-			}
-		}
-		policy := s.RewardPolicy
-		if policy == nil {
-			policy = HTMLReward{}
-		}
-		score.Value = 0.8*score.Value + 0.2*policy.Reward(r, reward > 0)
-		if err := writeTTL(tx, "site_reward/"+util.SiteKey(c.Request.Host), score, time.Duration(s.params.Retention.DedupFor)); err != nil {
-			return err
-		}
-		if err := increment(tx, "meta/outcomes", 1); err != nil {
-			return err
-		}
-		c.Terminal = time.Now().UnixNano()
-		if s.params.RevisitAfter > 0 && r.FailureClass != "excluded" {
-			if err := write(tx, revisitKey(retentionDeadline(c.Terminal, s.params.RevisitAfter), c.Request.URI), revisitEntry{FetcherRequest: c.Request, Origins: c.Origins, NormalPinned: c.NormalPinned}); err != nil {
+		// A fetch can finish before its publisher records the queue write.
+		// Whichever callback first leaves reserved owns this fresh turn.
+		if s.hasRepeated.Load() && c.Request.Attempt == 0 {
+			if err := increment(tx, "repeated/dispatch_step", 1); err != nil {
 				return err
 			}
 		}
-		c.State = "completed"
-		life := s.params.Retention.CompletedFor
-		if r.FailureClass == "excluded" {
-			c.State = "excluded"
-			c.ExclusionPolicy = s.exclusionPolicy
-			life = s.params.Retention.CompletedFor
-			if err := increment(tx, "meta/policy_skips", 1); err != nil {
-				return err
-			}
-		} else if !r.Success || r.HTTPCode >= 400 {
-			c.State = "failed"
-			if err := increment(tx, "meta/failed_fetches", 1); err != nil {
-				return err
-			}
-			life = s.params.Retention.FailedFor
-		}
-		if err := schedule(tx, c, true); err != nil {
+	}
+	if retried, err := s.scheduleRetry(tx, &c, r); err != nil || retried {
+		return err
+	}
+	var originCount int
+	if err := read(tx, "site_pending/"+util.SiteKey(c.Request.Host), &originCount); err != nil {
+		return err
+	}
+	var countErr error
+	if originCount <= 1 {
+		countErr = tx.Delete([]byte("site_pending/" + util.SiteKey(c.Request.Host)))
+	} else {
+		countErr = write(tx, "site_pending/"+util.SiteKey(c.Request.Host), originCount-1)
+	}
+	if err := countErr; err != nil {
+		return err
+	}
+	if err := s.recordOutcomeMetricsTx(tx, uri, c.Request.Host, r); err != nil {
+		return err
+	}
+	c.Terminal = s.clockNow().UnixNano()
+	if s.params.RevisitAfter > 0 && r.FailureClass != "excluded" {
+		if err := write(tx, revisitKey(retentionDeadline(c.Terminal, s.params.RevisitAfter), c.Request.URI), revisitEntry{FetcherRequest: c.Request, Origins: c.Origins, NormalPinned: c.NormalPinned}); err != nil {
 			return err
 		}
-		if err := tx.Delete([]byte(index(c))); err != nil {
+	}
+	c.State = "completed"
+	life := s.params.Retention.CompletedFor
+	if r.FailureClass == "excluded" {
+		c.State = "excluded"
+		c.ExclusionPolicy = s.exclusionPolicy
+		life = s.params.Retention.CompletedFor
+		if err := increment(tx, "meta/policy_skips", 1); err != nil {
 			return err
 		}
-		if life != 0 {
-			if err := write(tx, expiry(retentionDeadline(c.Terminal, life), "detail", uri), uri); err != nil {
-				return err
-			}
-		}
-		if err := write(tx, "u/"+uri, c); err != nil {
+	} else if !r.Success || r.HTTPCode >= 400 {
+		c.State = "failed"
+		if err := increment(tx, "meta/failed_fetches", 1); err != nil {
 			return err
 		}
-		var n int
-		if err := read(tx, "meta/pending", &n); err != nil {
+		life = s.params.Retention.FailedFor
+	}
+	if err := s.schedule(tx, c, true); err != nil {
+		return err
+	}
+	if err := tx.Delete([]byte(index(c))); err != nil {
+		return err
+	}
+	if life != 0 {
+		if err := write(tx, expiry(retentionDeadline(c.Terminal, life), "detail", uri), uri); err != nil {
 			return err
 		}
-		if observation != nil {
-			if err := observation(tx); err != nil {
-				return err
-			}
+	}
+	if err := s.writeCandidate(tx, c); err != nil {
+		return err
+	}
+	var n int
+	if err := read(tx, "meta/pending", &n); err != nil {
+		return err
+	}
+	if observation != nil {
+		if err := observation(tx); err != nil {
+			return err
 		}
-		return write(tx, "meta/pending", n-1)
-	})
+	}
+	return write(tx, "meta/pending", n-1)
 }
 func (s *Store) Cleanup(ctx context.Context, now time.Time) (int, error) {
 	s.mu.Lock()
@@ -865,20 +934,20 @@ func (s *Store) Cleanup(ctx context.Context, now time.Time) (int, error) {
 				return 0, err
 			}
 			var c Candidate
-			if err := read(tx, "u/"+uri, &c); err != nil {
+			if err := s.readCandidate(tx, uri, &c); err != nil {
 				return 0, err
 			}
 			if c.Terminal == 0 {
 				return 0, fmt.Errorf("expiration references active work")
 			}
 			if c.State == "excluded" {
-				if err := tx.Delete([]byte("u/" + uri)); err != nil {
+				if err := s.deleteCandidate(tx, uri); err != nil {
 					return 0, err
 				}
 			} else if strings.Contains(key, "/detail/") {
 				c.Request = message.FetcherRequest{URI: uri, RequestID: c.Request.RequestID}
 				c.State = "dedup"
-				if err := write(tx, "u/"+uri, c); err != nil {
+				if err := s.writeCandidate(tx, c); err != nil {
 					return 0, err
 				}
 				if d := s.params.Retention.DedupFor; d != 0 {
@@ -887,7 +956,7 @@ func (s *Store) Cleanup(ctx context.Context, now time.Time) (int, error) {
 					}
 				}
 			} else {
-				if err := tx.Delete([]byte("u/" + uri)); err != nil {
+				if err := s.deleteCandidate(tx, uri); err != nil {
 					return 0, err
 				}
 			}
@@ -938,6 +1007,28 @@ func (s *Store) Counts() (map[string]int64, error) {
 			}
 			out[field] = value
 		}
+		// Point reads expose maintenance debt without walking staged work or
+		// projection tombstones. Revisions are progress, not URL counts.
+		var revision, projected int64
+		if err := repeatedRead(tx, "repeated/revision", &revision); err != nil {
+			return err
+		}
+		if err := repeatedRead(tx, "repeated/projected", &projected); err != nil {
+			return err
+		}
+		out["repeated_projection_revision"] = revision
+		out["repeated_projected_revision"] = projected
+		out["repeated_projection_pending"] = max(0, revision-projected)
+		var routing RepeatedRouting
+		if err := repeatedRead(tx, "repeated/routing", &routing); err != nil {
+			return err
+		}
+		out["repeated_routing_active"] = 0
+		if routing.Phase != "" {
+			out["repeated_routing_active"] = 1
+		}
+		out["repeated_routing_target_revision"] = routing.Target
+		out["repeated_routing_completed_revision"] = routing.Completed
 		return nil
 	})
 	stats := s.ReclamationStats()

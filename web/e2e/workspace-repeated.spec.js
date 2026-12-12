@@ -63,11 +63,16 @@ for (const mobile of [false, true])
       await expect(page.locator(".crawl-state")).toHaveText("completed", {
         timeout: 30000,
       });
-      const compiled = JSON.parse(
+      const pipeline = JSON.parse(
         (await api(request, "pipeline", { crawl_id: record.id }))
           .configuration_json,
-      ).resources.find((r) => r.type === "frontier_store").parameters
-        .repeated_pages;
+      );
+      const compiled = pipeline.resources.some(
+        (r) => r.type === "origin_frontier",
+      )
+        ? pipeline.config.repeated_pages
+        : pipeline.resources.find((r) => r.type === "frontier_store").parameters
+            .repeated_pages;
       expect(compiled.mode).toBe(mode);
       if (mode !== "off")
         for (const [, key, , value] of fields)

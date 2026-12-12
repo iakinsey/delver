@@ -260,7 +260,18 @@ func (s *Store) Records(ctx context.Context, q RecordQuery) ([]SavedRecord, erro
 	if err := q.Validate(); err != nil {
 		return nil, err
 	}
-	where := []string{"1=1"}
+	reader, err := s.protectedReader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	return s.recordsWithReader(ctx, q, reader)
+}
+func (s *Store) recordsWithReader(ctx context.Context, q RecordQuery, reader *protectedReader) ([]SavedRecord, error) {
+	if err := q.Validate(); err != nil {
+		return nil, err
+	}
+	where := []string{"report_visible_payload(payload)"}
 	args := []interface{}{}
 	add := func(clause string, values ...interface{}) {
 		where = append(where, clause)
@@ -303,7 +314,7 @@ func (s *Store) Records(ctx context.Context, q RecordQuery) ([]SavedRecord, erro
 		add("id IN (SELECT docid FROM records_text WHERE records_text MATCH ?)", strings.Join(terms, " AND "))
 	}
 	args = append(args, q.Limit+1)
-	rows, err := s.db.QueryContext(ctx, "SELECT payload FROM saved_records WHERE "+strings.Join(where, " AND ")+" ORDER BY ts DESC,key DESC LIMIT ?", args...)
+	rows, err := reader.QueryContext(ctx, "SELECT payload FROM saved_records WHERE "+strings.Join(where, " AND ")+" ORDER BY ts DESC,key DESC LIMIT ?", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -322,7 +333,13 @@ func (s *Store) Records(ctx context.Context, q RecordQuery) ([]SavedRecord, erro
 			out = append(out, r)
 		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := reader.fence(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 func (s *Store) purgeRecords(ctx context.Context, match func(string) bool) error {
 	if err := s.purgeContentRetention(ctx, match); err != nil {

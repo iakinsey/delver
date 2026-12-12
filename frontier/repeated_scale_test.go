@@ -58,16 +58,38 @@ func repeatedMillionUpgrade(t *testing.T, s *Store, params StoreParams, n int, e
 	require.Equal(t, n/2, millionKeys(t, opened, "frb/"))
 	require.Equal(t, (n+1)/2, millionKeys(t, opened, "fb/"))
 	for _, strategy := range []string{"breadth_first", "depth_first", "host_diverse", "adaptive"} {
-		page, err := opened.ScanCandidates(ctx, strategy, ScanCursor{}, 100)
+		// The legacy logical candidate window retains its exact class share.
+		logical, err := opened.Candidates(ctx, strategy, "", 100)
 		require.NoError(t, err)
-		require.Len(t, page.Candidates, 100)
+		require.Len(t, logical, 100)
+		logicalRepeated := 0
+		for _, c := range logical {
+			if c.Repeated {
+				logicalRepeated++
+			}
+		}
+		require.Equal(t, 10, logicalRepeated)
+		// Physical lookahead counts tombstones, so its candidate composition may
+		// differ. Both classes must remain reachable; publication shares have their
+		// own unchanged durable turn counter and worker regression assertions.
+		cursor := ScanCursor{}
+		candidates := []Candidate{}
+		for pass := 0; pass < 100 && len(candidates) < 100; pass++ {
+			page, err := opened.ScanCandidates(ctx, strategy, cursor, 100-len(candidates))
+			require.NoError(t, err)
+			candidates = append(candidates, page.Candidates...)
+			require.False(t, page.Complete && len(candidates) < 100)
+			cursor = page.Cursor
+		}
+		require.Len(t, candidates, 100)
 		repeated := 0
-		for _, c := range page.Candidates {
+		for _, c := range candidates {
 			if c.Repeated {
 				repeated++
 			}
 		}
-		require.Equal(t, 10, repeated)
+		require.Greater(t, repeated, 0)
+		require.Less(t, repeated, len(candidates))
 	}
 	require.NoError(t, opened.SetFamilyExempt(ctx, family, true))
 	maintainRepeated(t, opened)

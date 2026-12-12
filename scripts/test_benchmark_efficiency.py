@@ -14,6 +14,37 @@ spec.loader.exec_module(efficiency)
 
 
 class BenchmarkComparisonTest(unittest.TestCase):
+    def test_distinct_layout_cases_keep_raw_names_and_pair_one_metric(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for name, expression, ns in [("baseline", "LayoutA", 100), ("candidate", "LayoutB", 50)]:
+                executable = root / name
+                executable.write_text(
+                    f"#!{sys.executable}\nimport sys\n"
+                    f"assert sys.argv[sys.argv.index('-test.bench')+1]=={expression!r}\n"
+                    f"print('Benchmark{expression} 1 {ns} ns/op')\n"
+                )
+                executable.chmod(0o700)
+            config = {
+                "root": str(root), "cpu": min(os.sched_getaffinity(0)), "procs": 1,
+                "benchmark": "Unused", "baseline_benchmark": "LayoutA",
+                "candidate_benchmark": "LayoutB", "case_name": "selection",
+                "benchtime": "1x", "timeout": 10, "metric": "ns/op",
+                "larger_is_better": False,
+            }
+            result = subprocess.run(
+                [sys.executable, "-"],
+                input=efficiency.MEASURE.replace("CONFIG", repr(json.dumps(config)), 1),
+                text=True, capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((root / "results.json").read_text())
+            self.assertEqual(report["summary"][0]["case"], "selection")
+            self.assertEqual(report["summary"][0]["pairs_above_five_percent"], 5)
+            self.assertEqual(report["samples"][0]["measurements"][0]["source_case"], "BenchmarkLayoutA")
+
     def test_throughput_direction_and_noise_use_selected_metric(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)

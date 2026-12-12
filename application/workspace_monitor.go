@@ -2,8 +2,10 @@ package application
 
 import (
 	"github.com/iakinsey/delver/config"
+	"github.com/iakinsey/delver/queue"
 	"github.com/iakinsey/delver/resource/maps"
 	"github.com/iakinsey/delver/worker"
+	log "github.com/sirupsen/logrus"
 	"time"
 )
 
@@ -22,6 +24,8 @@ func (w *Workspace) monitor() {
 				w.mu.Lock()
 				if w.dirty {
 					w.saveLocked()
+				} else if w.clockDirty {
+					w.saveRunClocksLocked()
 				}
 				w.mu.Unlock()
 				lastFlush = time.Now()
@@ -101,8 +105,17 @@ func (w *Workspace) checkRun(id string, slot *crawlSlot) {
 		control.mu.Lock()
 		if control.prepared != nil {
 			for _, d := range control.prepared.workerDefinitions() {
-				if d.Manager == "job" && d.Type != "frontier_cleanup" {
+				if d.Manager == "job" && d.Type != "frontier_cleanup" && d.Type != "frontier_next_projection" {
 					control.prepared.workers[d.Name].(worker.Pausable).Pause(true)
+				}
+			}
+		}
+		if control.prepared != nil {
+			for _, resource := range control.prepared.resources {
+				if _, native := resource.(interface{ FrontierResource() }); native {
+					if dispatch, ok := resource.(queue.PausableDispatch); ok {
+						dispatch.PauseDispatch(true)
+					}
 				}
 			}
 		}
@@ -132,26 +145,48 @@ func (w *Workspace) checkRun(id string, slot *crawlSlot) {
 		}
 		control.mu.Unlock()
 	}
+	nativeQueues := map[string]bool{}
+	var definitions []config.Worker
+	control.mu.Lock()
+	if control.prepared != nil {
+		definitions = control.prepared.workerDefinitions()
+		for name, resource := range control.prepared.resources {
+			if _, native := resource.(interface{ FrontierResource() }); native {
+				if _, isQueue := resource.(queue.Queue); isQueue {
+					nativeQueues[name] = true
+				}
+			}
+		}
+	}
+	control.mu.Unlock()
+	workersIdle := crawlWorkersIdle(snapshot.Workers, definitions)
+	unhandledPending := front["pending_and_active"]
 	idle := front["reserved"] == 0
-	for _, n := range snapshot.Queues {
+	for name, n := range snapshot.Queues {
+		if slot.draining && nativeQueues[name] {
+			n = snapshot.QueueStates[name]["leased"]
+		} else if n > 0 && nativeQueues[name] && workersIdle && sourceDone && effectiveTermination(run).WhenDrained && snapshot.QueueStates[name]["leased"] == 0 {
+			known, pending, err := control.unexcludedCompletionWork(w.ctx, name)
+			if err != nil {
+				log.WithError(err).Warn("Frontier completion check failed")
+				idle = false
+			} else if known && !pending {
+				unhandledPending -= snapshot.QueueStates[name]["pending_and_active"]
+				n = 0
+			}
+		}
 		if n != 0 {
 			idle = false
 		}
 	}
-	control.mu.Lock()
-	var definitions []config.Worker
-	if control.prepared != nil {
-		definitions = control.prepared.workerDefinitions()
-	}
-	control.mu.Unlock()
-	idle = idle && crawlWorkersIdle(snapshot.Workers, definitions)
+	idle = idle && workersIdle
 	for _, counts := range snapshot.QueueStates {
 		if counts["failed"] > 0 {
 			idle = false
 		}
 	}
 	if !slot.draining {
-		idle = idle && effectiveTermination(run).WhenDrained && sourceDone && front["pending_and_active"] == 0 && front["deferred_discoveries"] == 0
+		idle = idle && effectiveTermination(run).WhenDrained && sourceDone && unhandledPending == 0 && front["deferred_discoveries"] == 0
 	}
 	if idle {
 		slot.stable++
@@ -188,7 +223,7 @@ func crawlWorkersIdle(activities map[string]worker.Activity, definitions []confi
 		}
 		maintenance := false
 		for _, definition := range definitions {
-			if definition.Name == name && definition.Manager == "job" && (definition.Type == "frontier_publisher" || definition.Type == "frontier_cleanup") {
+			if definition.Name == name && definition.Manager == "job" && (definition.Type == "frontier_publisher" || definition.Type == "frontier_cleanup" || definition.Type == "frontier_next_projection" || definition.Type == "frontier_next_routing" || definition.Type == "origin_backlog") {
 				maintenance = true
 				break
 			}

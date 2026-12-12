@@ -37,7 +37,7 @@ func (s *Store) ReserveBatch(ctx context.Context, rows []Candidate) ([]Candidate
 				}
 				c := rows[len(out)+i]
 				if err := s.reserveTx(tx, &c); err != nil {
-					if errors.Is(err, ErrCooling) || errors.Is(err, ErrTrapExcluded) || errors.Is(err, ErrDispatchBudget) {
+					if errors.Is(err, ErrCooling) || errors.Is(err, ErrTrapExcluded) || errors.Is(err, ErrDispatchBudget) || errors.Is(err, ErrStaleCandidate) {
 						stopped = err
 						return len(pending), nil
 					}

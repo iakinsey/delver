@@ -172,6 +172,12 @@ func (w *Workspace) crawlOperations(ctx context.Context, r *CrawlRecord, slot *c
 // All accepted commands execute under the same per-crawl slot lock.
 func (w *Workspace) executeWorkflow(r *CrawlRecord, slot *crawlSlot, action string, revision uint64, op *Operation) error {
 	switch action {
+	case "frontier_migrate":
+		return w.executeOriginFirstMigration(r, slot, op)
+	case "origin_migrate":
+		return w.executeOriginMigration(r, slot, op)
+	case "origin_restore":
+		return w.executeOriginRestore(r, slot, op)
 	case "text_remove":
 		return w.executeTextRemoval(r, slot, op)
 	case "text_prepare":

@@ -140,6 +140,9 @@ func (s *Store) IncomingSites(ctx context.Context, root string, depth int) ([]Si
 	return out, revision, partial, e
 }
 func (s *Store) PurgeSite(ctx context.Context, key string) error {
+	if err := s.purgeTrapDecisions(ctx, func(raw string) bool { return site.Key(raw) == key }); err != nil {
+		return err
+	}
 	if err := s.purgeContentRetention(ctx, func(raw string) bool { return site.Key(raw) == key }); err != nil {
 		return err
 	}
@@ -166,6 +169,9 @@ func (s *Store) PurgeSite(ctx context.Context, key string) error {
 }
 
 func (s *Store) PurgeMatchingHosts(ctx context.Context, match func(string) bool) error {
+	if err := s.purgeTrapDecisions(ctx, func(raw string) bool { u, e := url.Parse(raw); return e == nil && match(u.Hostname()) }); err != nil {
+		return err
+	}
 	if err := s.purgeRecords(ctx, func(raw string) bool { u, e := url.Parse(raw); return e == nil && match(u.Hostname()) }); err != nil {
 		return err
 	}
@@ -230,15 +236,22 @@ func (s *Store) PurgeMatchingHosts(ctx context.Context, match func(string) bool)
 	}
 }
 func (s *Store) PurgeURL(ctx context.Context, raw string) error {
-	if err := s.purgeRecords(ctx, func(uri string) bool { return uri == raw }); err != nil {
-		return err
-	}
-	if err := s.purgeRepeated(ctx, func(uri string) bool { return uri == raw }); err != nil {
-		return err
-	}
 	uri, _, e := Normalize(raw)
 	if e != nil {
 		return e
+	}
+	match := func(value string) bool {
+		normalized, _, err := Normalize(value)
+		return err == nil && normalized == uri
+	}
+	if err := s.purgeTrapDecisions(ctx, match); err != nil {
+		return err
+	}
+	if err := s.purgeRecords(ctx, match); err != nil {
+		return err
+	}
+	if err := s.purgeRepeated(ctx, match); err != nil {
+		return err
 	}
 	key := sha256.Sum256([]byte(uri))
 	return s.batch(ctx, func(tx *sql.Tx) error {
@@ -254,6 +267,14 @@ func (s *Store) PurgeURL(ctx context.Context, raw string) error {
 		if _, e = tx.ExecContext(ctx, `DELETE FROM urls WHERE key=?`, key[:]); e != nil {
 			return e
 		}
+		var native int
+		e = tx.QueryRowContext(ctx, `SELECT value FROM progress WHERE key='native-url-accounting-mode'`).Scan(&native)
+		if e != nil && e != sql.ErrNoRows {
+			return e
+		}
+		if native == 1 {
+			return nil
+		} // The owning shard's durable removal adjusts counts.
 		if _, e = tx.ExecContext(ctx, `UPDATE hosts SET known=known-1,visited=visited-? WHERE id=?`, visited, host); e != nil {
 			return e
 		}
@@ -349,6 +370,9 @@ func (s *Store) MatchingCounts(ctx context.Context, entries []protection.Entry) 
 // truncation removes accessible old frames; this is not forensic device erasure.
 func (s *Store) VerifyPurged(ctx context.Context, entries []protection.Entry, sites []protection.Target) error {
 	matcher := protection.NewMatcher(entries, sites)
+	if err := s.verifyTrapDecisions(ctx, matcher.Matches); err != nil {
+		return err
+	}
 	rows, err := s.db.QueryContext(ctx, "SELECT payload FROM saved_records")
 	if err != nil {
 		return err
@@ -458,6 +482,9 @@ func (s *Store) VerifyPurged(ctx context.Context, entries []protection.Entry, si
 	}
 	s.write.Lock()
 	defer s.write.Unlock()
+	if err := s.releaseWALReadMarkLocked(); err != nil {
+		return err
+	}
 	var busy, frames, checkpointed int
 	if e := s.db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &frames, &checkpointed); e != nil {
 		return e
@@ -465,5 +492,6 @@ func (s *Store) VerifyPurged(ctx context.Context, entries []protection.Entry, si
 	if busy != 0 {
 		return fmt.Errorf("report checkpoint busy")
 	}
+	s.writer.checkpointUnapplied.Store(0)
 	return nil
 }

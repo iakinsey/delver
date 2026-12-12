@@ -30,12 +30,12 @@ func expertRuntimeControls(a config.Application, t Termination) (config.Applicat
 		if w.Type == "http_fetcher" {
 			fetchInboxes[w.Inbox] = true
 		}
-		if t.WhenDrained && w.Manager == "job" && w.Type != "frontier_publisher" && w.Type != "frontier_cleanup" && !w.Once {
+		if t.WhenDrained && w.Manager == "job" && !frontierMaintenanceJob(w.Type) && !w.Once {
 			return a, errs.NewRequestError("finish-on-drain requires custom source jobs to declare once:true and use source_progress")
 		}
 	}
 	for i, r := range a.Resources {
-		if r.Type != "frontier_store" {
+		if r.Type != "frontier_store" && r.Type != "origin_frontier" {
 			continue
 		}
 		frontiers++
@@ -56,7 +56,7 @@ func expertRuntimeControls(a config.Application, t Termination) (config.Applicat
 	}
 	if t.MaxRequests > 0 {
 		if frontiers != 1 {
-			return a, errs.NewRequestError("a workspace request budget requires exactly one frontier_store")
+			return a, errs.NewRequestError("a workspace request budget requires exactly one frontier_store or origin_frontier")
 		}
 		for _, w := range a.Workers {
 			if fetchInboxes[w.Outbox] {
@@ -65,4 +65,8 @@ func expertRuntimeControls(a config.Application, t Termination) (config.Applicat
 		}
 	}
 	return a, Validate(a)
+}
+
+func frontierMaintenanceJob(kind string) bool {
+	return kind == "frontier_publisher" || kind == "frontier_cleanup" || kind == "frontier_next_projection" || kind == "frontier_next_routing" || kind == "origin_backlog"
 }

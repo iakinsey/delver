@@ -12,9 +12,13 @@ import (
 // RuntimeDependencies are scoped to a single crawl. Factories should capture
 // these settings rather than consulting process-wide config during execution.
 type RuntimeDependencies struct {
-	Reporter      report.Writer
-	Configuration config.Config
-	Metrics       metrics.MetricSink
+	// FrontierRestore opens a paused native owner without activating report
+	// accounting. Only serialized reverse-projection operations set it; worker
+	// construction and ordinary runtime resources retain the normal path.
+	FrontierRestore bool
+	Reporter        report.Writer
+	Configuration   config.Config
+	Metrics         metrics.MetricSink
 }
 type RuntimeResourceFactory func(context.Context, json.RawMessage, RuntimeDependencies) (interface{}, error)
 type RuntimeWorkerFactory func(context.Context, json.RawMessage, map[string]interface{}, RuntimeDependencies) (worker.Worker, error)

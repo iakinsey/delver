@@ -51,6 +51,10 @@ func (s *fileQueue) VerifyNoMatches(ctx context.Context, match func(string) bool
 					return fmt.Errorf("unsupported queue file prevents verification")
 				}
 				e = func() error {
+					if privateQueueFile(entry.Name()) {
+						s.preparation.Lock()
+						defer s.preparation.Unlock()
+					}
 					s.putLock.Lock()
 					defer s.putLock.Unlock()
 					raw, x := os.ReadFile(filepath.Join(root, entry.Name()))

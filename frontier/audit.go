@@ -154,7 +154,7 @@ func (s *Store) Audit(ctx context.Context, out io.Writer, progress func(int64)) 
 					}
 					row := AuditDiscovery{Kind: "staged", URI: auditHash([]byte(uri)), Payload: auditHash(raw), Origin: auditHash([]byte(origin)), Receipt: auditHash([]byte(marker)), Replay: auditHash([]byte(string(req.RequestID) + "\x00" + string(req.FrontierGeneration))), Depth: req.Depth, Hops: req.Hops, Attempt: req.Attempt, Normal: !repeated}
 					var c Candidate
-					if e = read(tx, "u/"+uri, &c); e == nil {
+					if e = s.readCandidate(tx, uri, &c); e == nil {
 						row.CandidateState = c.State
 						row.Better = req.BetterTraversalThan(c.Request)
 					} else if e != badger.ErrKeyNotFound {

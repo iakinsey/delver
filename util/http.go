@@ -447,16 +447,30 @@ func (s *limitedTransport) RoundTrip(req *http.Request) (responseResult *http.Re
 	priorRelease := release
 	release = func() { cancelBody(); priorRelease() }
 	if s.owner.Reporter != nil && flow.IsFetchAttempt(req.Context()) && req.Response != nil && req.Response.Request != nil {
-		if e := s.owner.Reporter.Discover(req.Context(), []report.URL{{URI: req.URL.String(), Origin: req.Response.Request.URL.String()}}); e != nil {
+		reportStarted := time.Now()
+		e := s.owner.Reporter.Discover(req.Context(), []report.URL{{URI: req.URL.String(), Origin: req.Response.Request.URL.String()}})
+		if s.owner.Flow != nil {
+			s.owner.Flow.Measure("report_redirect", time.Since(reportStarted))
+		}
+		if e != nil {
 			release()
 			return nil, fmt.Errorf("report storage: %w", e)
 		}
 	}
+	transportStarted := time.Now()
 	response, err := s.base.RoundTrip(req)
+	if s.owner.Flow != nil {
+		s.owner.Flow.Measure("transport_headers", time.Since(transportStarted))
+	}
 	if response != nil && s.owner.Reporter != nil && flow.IsFetchAttempt(req.Context()) {
 		receiptCtx, cancelReceipt := context.WithTimeout(context.WithoutCancel(req.Context()), 5*time.Second)
 		defer cancelReceipt()
-		if e := s.owner.Reporter.Response(receiptCtx, req.URL.String(), response.StatusCode); e != nil {
+		reportStarted := time.Now()
+		e := s.owner.Reporter.Response(receiptCtx, req.URL.String(), response.StatusCode)
+		if s.owner.Flow != nil {
+			s.owner.Flow.Measure("report_response", time.Since(reportStarted))
+		}
+		if e != nil {
 			if response.Body != nil {
 				response.Body.Close()
 			}
@@ -479,7 +493,7 @@ func (s *limitedTransport) RoundTrip(req *http.Request) (responseResult *http.Re
 		if s.owner.BodyTimeout > 0 {
 			timer = time.AfterFunc(s.owner.BodyTimeout, func() { timedOut.Store(true); cancelBody() })
 		}
-		response.Body = &limitedBody{ReadCloser: response.Body, timedOut: timedOut, release: func() {
+		response.Body = &limitedBody{ReadCloser: response.Body, timedOut: timedOut, flow: s.owner.Flow, release: func() {
 			if timer != nil {
 				timer.Stop()
 			}
@@ -494,13 +508,23 @@ func (s *limitedTransport) RoundTrip(req *http.Request) (responseResult *http.Re
 
 type limitedBody struct {
 	timedOut *atomic.Bool
+	flow     *flow.Controller
 	io.ReadCloser
 	once    sync.Once
 	release func()
 }
 
 func (b *limitedBody) Read(data []byte) (int, error) {
+	started := time.Now()
 	n, err := b.ReadCloser.Read(data)
+	if b.flow != nil {
+		elapsed := time.Since(started)
+		// Read-call time excludes inspection, sink writes and caller delays
+		// between reads. Go's transparent decompression, when used, is included.
+		b.flow.Measure("transport_read", elapsed)
+		b.flow.Counter("transport_read_nanoseconds", int64(elapsed))
+		b.flow.Counter("transport_delivered_bytes", int64(n))
+	}
 	if err != nil && b.timedOut != nil && b.timedOut.Load() {
 		err = context.DeadlineExceeded
 	}

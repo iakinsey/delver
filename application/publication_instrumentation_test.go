@@ -87,6 +87,21 @@ func (q *diagnosisQueue) PublicationReady(r message.FetcherRequest) (bool, error
 	}
 	return true, nil
 }
+
+func (q *diagnosisQueue) PublicationOriginCapacity(origin string) (int, error) {
+	if target, ok := q.Queue.(interface{ PublicationOriginCapacity(string) (int, error) }); ok {
+		return target.PublicationOriginCapacity(origin)
+	}
+	return int(^uint(0) >> 1), nil
+}
+
+func (s *rpsMeasuredStore) ScanOriginPublicationCandidates(ctx context.Context, strategy, last string, cursor frontier.ScanCursor, limit, wanted int, ready func(message.FetcherRequest) (bool, error), capacity func(string) (int, error)) (page frontier.CandidatePage, err error) {
+	err = s.times.measure(ctx, s.caller+".selection", func() error {
+		page, err = s.Store.ScanOriginPublicationCandidates(ctx, strategy, last, cursor, limit, wanted, ready, capacity)
+		return err
+	})
+	return
+}
 func (q *diagnosisQueue) TryPublication(r message.FetcherRequest) (func(), bool, error) {
 	if target, ok := q.Queue.(interface {
 		TryPublication(message.FetcherRequest) (func(), bool, error)

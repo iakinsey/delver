@@ -75,6 +75,10 @@ func (s *fileQueue) PurgeMatching(ctx context.Context, match func(string) bool) 
 					return fmt.Errorf("unsupported queue file prevents cleanup")
 				}
 				e = func() error {
+					if privateQueueFile(entry.Name()) {
+						s.preparation.Lock()
+						defer s.preparation.Unlock()
+					}
 					s.putLock.Lock()
 					defer s.putLock.Unlock()
 					defer s.invalidateCandidatesLocked()
@@ -132,8 +136,20 @@ func (s *crawlQueue) PurgeMatching(ctx context.Context, match func(string) bool)
 		if e := ctx.Err(); e != nil {
 			return e
 		}
-		count := 0
-		last := cursor
+		last, count, clean, finished, err := s.cleanPurgeBatch(ctx, cursor, match)
+		if err != nil {
+			return err
+		}
+		if clean {
+			cursor = last
+			protection.CleanupScanned(ctx, int64(count))
+			if finished {
+				return nil
+			}
+			continue
+		}
+		count = 0
+		last = cursor
 		e := s.update(ctx, func(tx *badger.Txn) error {
 			opts := badger.DefaultIteratorOptions
 			opts.PrefetchValues = false

@@ -39,32 +39,66 @@ type HostReport struct {
 }
 
 func (s *Store) HostReport(ctx context.Context, raw string) (HostReport, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	name, err := NormalizeHost(raw)
 	r := HostReport{Host: name}
 	if err != nil {
 		return r, err
 	}
-	if err = s.policy.Check("http://" + name + "/"); err != nil {
+	if err = s.policy.CheckOrigin("http://" + name + "/"); err != nil {
 		return r, err
 	}
+	reader, err := s.protectedReader(ctx)
+	if err != nil {
+		return r, err
+	}
+	defer reader.Close()
 	var id int64
-	err = s.db.QueryRowContext(ctx, "SELECT h.id,h.known,h.visited,"+hostConnections+" FROM hosts h WHERE name=?", name).Scan(&id, &r.Known, &r.Visited, &r.Connections)
+	err = reader.QueryRowContext(ctx, "SELECT h.id,h.known,h.visited,"+visibleHostConnections+" FROM hosts h WHERE name=?", name).Scan(&id, &r.Known, &r.Visited, &r.Connections)
 	if err != nil && err != sql.ErrNoRows {
 		return r, err
 	}
 	r.Found = err == nil
 	r.NotVisited = r.Known - r.Visited
 	if r.Found {
-		if err = s.db.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM edges WHERE target=?),(SELECT count(*) FROM edges WHERE source=?),revision,partial FROM meta WHERE id=1", id, id).Scan(&r.Incoming, &r.Outgoing, &r.Revision, &r.Partial); err != nil {
+		if err = reader.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM edges JOIN hosts h ON h.id=source WHERE target=? AND report_visible_host(h.name)),(SELECT count(*) FROM edges JOIN hosts h ON h.id=target WHERE source=? AND report_visible_host(h.name)),revision,partial FROM meta WHERE id=1", id, id).Scan(&r.Incoming, &r.Outgoing, &r.Revision, &r.Partial); err != nil {
 			return r, err
 		}
 	}
 	var first, last sql.NullInt64
 	var duration sql.NullFloat64
-	err = s.db.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(outcome='success'),0),coalesce(sum(outcome='failed'),0),min(nullif(ts,0)),max(nullif(ts,0)),avg(nullif(json_extract(payload,'$.duration_ms'),0)),coalesce(sum(json_extract(payload,'$.bytes_received')),0),coalesce(sum(json_extract(payload,'$.bytes_stored')),0) FROM saved_records WHERE host=?`, name).Scan(&r.Attempts, &r.Successes, &r.Failures, &first, &last, &duration, &r.Received, &r.Stored)
-	if err != nil {
+	// Read and policy-check the host's saved rows once. Repeated table scans
+	// otherwise reread payload pages for each distribution on large histories.
+	query := `WITH observations AS MATERIALIZED (
+ SELECT outcome,ts,status,
+ json_extract(payload,'$.duration_ms') AS duration,
+ json_extract(payload,'$.bytes_received') AS received,
+ json_extract(payload,'$.bytes_stored') AS stored,
+ json_extract(payload,'$.content_type') AS content_type,
+ json_extract(payload,'$.language') AS language,
+ json_extract(payload,'$.title') AS title,
+ json_extract(payload,'$.redirect') AS redirect
+ FROM saved_records WHERE host=? AND report_visible_uri(uri)
+ ) SELECT count(*),coalesce(sum(outcome='success'),0),coalesce(sum(outcome='failed'),0),
+ min(nullif(ts,0)),max(nullif(ts,0)),avg(nullif(duration,0)),
+ coalesce(sum(received),0),coalesce(sum(stored),0)`
+	groups := []struct {
+		column string
+		target *[]map[string]interface{}
+	}{{"status", &r.Statuses}, {"content_type", &r.ContentTypes}, {"language", &r.Languages}, {"title", &r.Titles}, {"redirect", &r.Redirects}}
+	encodedGroups := make([]string, len(groups))
+	destinations := []interface{}{&r.Attempts, &r.Successes, &r.Failures, &first, &last, &duration, &r.Received, &r.Stored}
+	for i, group := range groups {
+		query += `,(SELECT json_group_array(json_object('value',value,'count',n)) FROM (
+ SELECT ` + group.column + ` AS value,count(*) AS n FROM observations
+ WHERE ` + group.column + ` IS NOT NULL AND ` + group.column + `!=''
+ GROUP BY ` + group.column + ` HAVING report_visible_text(COALESCE(CAST(` + group.column + ` AS TEXT),''))
+ ORDER BY n DESC,` + group.column + ` LIMIT 20))`
+		destinations = append(destinations, &encodedGroups[i])
+	}
+	query += ` FROM observations`
+	if err = reader.QueryRowContext(ctx, query, name).Scan(destinations...); err != nil {
 		return r, err
 	}
 	if first.Valid {
@@ -76,32 +110,12 @@ func (s *Store) HostReport(ctx context.Context, raw string) (HostReport, error) 
 	if duration.Valid {
 		r.AverageDuration = &duration.Float64
 	}
-	group := func(expression string) ([]map[string]interface{}, error) {
-		rows, e := s.db.QueryContext(ctx, "SELECT "+expression+",count(*) FROM saved_records WHERE host=? AND "+expression+" IS NOT NULL AND "+expression+"!='' GROUP BY "+expression+" ORDER BY count(*) DESC,"+expression+" LIMIT 20", name)
-		if e != nil {
-			return nil, e
-		}
-		defer rows.Close()
-		out := []map[string]interface{}{}
-		for rows.Next() {
-			var value interface{}
-			var n int64
-			if e = rows.Scan(&value, &n); e != nil {
-				return nil, e
-			}
-			out = append(out, map[string]interface{}{"value": value, "count": n})
-		}
-		return out, rows.Err()
-	}
-	for _, entry := range []struct {
-		expr   string
-		target *[]map[string]interface{}
-	}{{"status", &r.Statuses}, {"json_extract(payload,'$.content_type')", &r.ContentTypes}, {"json_extract(payload,'$.language')", &r.Languages}, {"json_extract(payload,'$.title')", &r.Titles}, {"json_extract(payload,'$.redirect')", &r.Redirects}} {
-		if *entry.target, err = group(entry.expr); err != nil {
-			return r, err
+	for i, group := range groups {
+		if err = json.Unmarshal([]byte(encodedGroups[i]), group.target); err != nil {
+			return r, fmt.Errorf("host distribution: %w", err)
 		}
 	}
-	r.Records, err = s.Records(ctx, RecordQuery{Host: name, Limit: 10})
+	r.Records, err = s.recordsWithReader(ctx, RecordQuery{Host: name, Limit: 10}, reader)
 	if err != nil {
 		return r, err
 	}
@@ -109,13 +123,16 @@ func (s *Store) HostReport(ctx context.Context, raw string) (HostReport, error) 
 		r.Records = r.Records[:10]
 	}
 	var payload string
-	err = s.db.QueryRowContext(ctx, `SELECT f.payload FROM repeated_sites h JOIN repeated_families f ON h.family=f.id JOIN repeated_meta m ON h.epoch=m.epoch AND f.epoch=m.epoch WHERE h.site=?`, name).Scan(&payload)
-	if err == nil {
+	err = reader.QueryRowContext(ctx, `SELECT f.payload FROM repeated_sites h JOIN repeated_families f ON h.family=f.id JOIN repeated_meta m ON h.epoch=m.epoch AND f.epoch=m.epoch WHERE h.site=?`, name).Scan(&payload)
+	if err == nil && reader.visible(payload) {
 		if err = json.Unmarshal([]byte(payload), &r.Family); err != nil {
 			return r, err
 		}
-	} else if err != sql.ErrNoRows {
+	} else if err != nil && err != sql.ErrNoRows {
 		return r, fmt.Errorf("family inspection: %w", err)
+	}
+	if err := reader.fence(); err != nil {
+		return HostReport{}, err
 	}
 	return r, nil
 }

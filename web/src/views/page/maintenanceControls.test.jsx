@@ -27,6 +27,72 @@ function openDetails() {
   d.open = true;
   fireEvent(d, new Event("toggle"));
 }
+it.each([false, true])(
+  "shows automatic native compaction and scopes manual reclamation to legacy storage (%s)",
+  async (present) => {
+    crawlAPI.mockImplementation((action) =>
+      Promise.resolve(
+        action === "operations"
+          ? []
+          : action === "storage_status"
+            ? {
+                backend: "origin-first-v1",
+                disk: { allocated_bytes: 1234 },
+                legacy_storage: {
+                  present,
+                  ...(present ? { disk: { allocated_bytes: 5678 } } : {}),
+                },
+              }
+            : action === "detail"
+              ? { ...record, revision: 11 }
+              : { id: "reclaim", state: "completed", action },
+      ),
+    );
+    render(<MaintenanceControls record={record} onError={vi.fn()} />);
+    openDetails();
+    expect(await screen.findByText("Automatic")).toBeTruthy();
+    expect(screen.queryByText("Reclaim obsolete storage")).toBeNull();
+    if (present) {
+      expect(screen.getByText("5678")).toBeTruthy();
+      fireEvent.click(screen.getByText("Reclaim legacy storage"));
+      await waitFor(() =>
+        expect(crawlAPI).toHaveBeenCalledWith(
+          "storage_reclaim",
+          expect.objectContaining({ run_id: "run", revision: 11 }),
+        ),
+      );
+    } else {
+      expect(screen.queryByText("Reclaim legacy storage")).toBeNull();
+      expect(screen.queryByText("Legacy allocated bytes")).toBeNull();
+    }
+    expect(screen.getByText("Download frontier audit")).toBeTruthy();
+  },
+);
+it("shows shard and receipt progress during frontier cache preparation", async () => {
+  crawlAPI.mockImplementation((action) =>
+    Promise.resolve(
+      action === "operations"
+        ? [
+            {
+              id: "migration",
+              action: "frontier_migrate",
+              state: "running",
+              run_id: "run",
+              maintenance: {
+                phase: "preparing receipt cache",
+                records: 257,
+                source_index: 2,
+                offset: 123456,
+              },
+            },
+          ]
+        : {},
+    ),
+  );
+  render(<MaintenanceControls record={record} onError={vi.fn()} />);
+  openDetails();
+  expect(await screen.findByText(/Shard 3 · Receipts 123456/)).toBeTruthy();
+});
 it("loads storage only when expanded and submits fresh revisions", async () => {
   const getRandomValues = globalThis.crypto.getRandomValues.bind(
     globalThis.crypto,
@@ -189,6 +255,89 @@ it("prepares text removal without submitting a removal command", async () => {
   );
   expect(crawlAPI.mock.calls.some(([a]) => a === "text_remove")).toBe(false);
 });
+
+it.each(["frontier_migrate", "origin_migrate", "origin_restore"])(
+  "shows bounded progress and cancels %s",
+  async (action) => {
+    const job = {
+      id: "format-job",
+      action,
+      state: "running",
+      run_id: "run",
+      maintenance: { job_id: "format-job", phase: "projecting", records: 128 },
+    };
+    crawlAPI.mockImplementation((name) =>
+      Promise.resolve(
+        name === "operations"
+          ? [job]
+          : name === "detail"
+            ? { ...record, revision: 17 }
+            : {},
+      ),
+    );
+    render(<MaintenanceControls record={record} onError={vi.fn()} />);
+    openDetails();
+    expect(
+      await screen.findByText(/projecting · Records 128/),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: `Cancel ${action}` }));
+    await waitFor(() =>
+      expect(crawlAPI).toHaveBeenCalledWith(
+        "maintenance_cancel",
+        expect.objectContaining({
+          revision: 17,
+          operation_id: "format-job",
+          run_id: "run",
+        }),
+      ),
+    );
+  },
+);
+
+it.each(
+  ["frontier_migrate", "origin_migrate", "origin_restore"].flatMap((action) =>
+    ["failed", "cancelled", "interrupted"].map((state) => [action, state]),
+  ),
+)(
+  "resumes %s after %s with its run and fresh revision",
+  async (action, state) => {
+    const job = {
+      id: "old-format-job",
+      action,
+      state,
+      run_id: "historical-run",
+      input: { run_id: "historical-run" },
+      maintenance: {
+        job_id: "original-format-job",
+        phase: "projecting",
+        records: 128,
+      },
+    };
+    crawlAPI.mockImplementation((name) =>
+      Promise.resolve(
+        name === "operations"
+          ? [job]
+          : name === "detail"
+            ? { ...record, revision: 19 }
+            : {},
+      ),
+    );
+    render(<MaintenanceControls record={record} onError={vi.fn()} />);
+    openDetails();
+    fireEvent.click(await screen.findByRole("button", { name: "Resume" }));
+    await waitFor(() =>
+      expect(crawlAPI).toHaveBeenCalledWith(
+        "command",
+        expect.objectContaining({
+          action,
+          revision: 19,
+          run_id: "historical-run",
+          resume: "original-format-job",
+        }),
+      ),
+    );
+  },
+);
 it.each(["record", "legacy"])(
   "requires explicit removal confirmation for %s parity",
   async (mode) => {
@@ -237,3 +386,33 @@ it.each(["record", "legacy"])(
     );
   },
 );
+
+it("keeps native migration controls available when storage inspection fails", async () => {
+  const onError = vi.fn();
+  crawlAPI.mockImplementation((action) => {
+    if (action === "storage_status")
+      return Promise.reject(new Error("inspection failed"));
+    return Promise.resolve(
+      action === "operations"
+        ? [
+            {
+              id: "native-migration",
+              action: "frontier_migrate",
+              state: "running",
+              run_id: "run",
+              maintenance: { phase: "importing", records: 128 },
+            },
+          ]
+        : {},
+    );
+  });
+  render(<MaintenanceControls record={record} onError={onError} />);
+  openDetails();
+  expect(
+    await screen.findByText(/importing · Records 128/),
+  ).toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: "Cancel frontier_migrate" }),
+  ).toBeEnabled();
+  expect(onError).toHaveBeenCalledWith("inspection failed");
+});

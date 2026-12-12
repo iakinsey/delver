@@ -206,3 +206,15 @@ func decodeSavedRecords(value interface{}) []report.SavedRecord {
 	json.Unmarshal(b, &records)
 	return records
 }
+
+func TestWorkspaceRecordsAvailableWhileProtectionCleanupPending(t *testing.T) {
+	w, r := recordsWorkspace(t)
+	release, err := w.holdProtectionCleanup(context.Background())
+	require.NoError(t, err)
+	defer release()
+	_, err = w.protection.Trigger("http://unrelated.test/", "synthetic", r.ID, r.Runs[0].ID, 0)
+	require.Error(t, err)
+	require.True(t, w.protection.HasUnfinished())
+	page := workspaceCall(t, w, "records", map[string]interface{}{"crawl_id": r.ID, "limit": 50}).(map[string]interface{})
+	require.Len(t, decodeSavedRecords(page["rows"]), 50)
+}

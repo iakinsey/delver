@@ -41,7 +41,11 @@ func (s *adversarialExtractor) PerformContext(ctx context.Context, f *os.File, c
 		return nil, errors.Wrap(err, "adversarial extractor")
 	}
 
-	origin, err := url.Parse(composite.URI)
+	location := composite.EffectiveURI
+	if location == "" {
+		location = composite.URI
+	}
+	origin, err := url.Parse(location)
 
 	if err != nil {
 		return nil, err
@@ -69,8 +73,8 @@ func (s *adversarialExtractor) PerformContext(ctx context.Context, f *os.File, c
 	var structure *trap.Observation
 	if cache := prepared(ctx); cache != nil {
 		cache.Lock()
-		if cache.structure != nil && cache.uri == composite.URI {
-			observation := cache.structure.Observation(composite.URI, uris)
+		if cache.structure != nil && cache.uri == location {
+			observation := cache.structure.Observation(location, uris)
 			structure = &observation
 		}
 		cache.Unlock()
@@ -79,7 +83,7 @@ func (s *adversarialExtractor) PerformContext(ctx context.Context, f *os.File, c
 		if _, err := f.Seek(0, 0); err != nil {
 			return nil, err
 		}
-		observation, err := trap.Observe(ctx, f, composite.URI, uris)
+		observation, err := trap.Observe(ctx, f, location, uris)
 		if err != nil {
 			return nil, err
 		}

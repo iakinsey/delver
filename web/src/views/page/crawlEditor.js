@@ -740,7 +740,7 @@ export function CrawlEditor({
                 }
               />
             </Field>
-            <h3>Storage reclamation</h3>
+            <h3>Value-log reclamation</h3>
             <Field label="Reclamation interval">
               <input
                 required

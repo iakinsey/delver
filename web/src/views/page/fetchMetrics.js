@@ -11,7 +11,12 @@ export function FetchMetrics({ data, frontier }) {
           ["Attempts/s", data.rates?.attempts],
           ["Successes/s", data.rates?.successes],
           ["HTML/s", data.rates?.html],
-          ["Unique HTML/s", data.rates?.unique_html],
+          [
+            frontier?.unique_html_estimated
+              ? "Unique HTML/s (est.)"
+              : "Unique HTML/s",
+            data.rates?.unique_html,
+          ],
           ["Admissions/s", data.rates?.admitted],
           ["Terminal outcomes/s", data.rates?.terminal_outcomes],
           ["Bytes/s", data.rates?.bytes],
@@ -81,6 +86,7 @@ export function FetchMetrics({ data, frontier }) {
                 <th>Mean ms</th>
                 <th>p50 ms</th>
                 <th>p95 ms</th>
+                <th>p99 ms</th>
                 <th>Max ms</th>
               </tr>
             </thead>
@@ -92,6 +98,7 @@ export function FetchMetrics({ data, frontier }) {
                   <td>{number(v.mean_ms)}</td>
                   <td>{number(v.p50_ms)}</td>
                   <td>{number(v.p95_ms)}</td>
+                  <td>{v.p99_ms == null ? "—" : number(v.p99_ms)}</td>
                   <td>{number(v.max_ms)}</td>
                 </tr>
               ))}

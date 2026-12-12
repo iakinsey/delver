@@ -262,6 +262,9 @@ func (w *Workspace) executeProtectionPurge(ctx context.Context, i protection.Inc
 					continue
 				}
 				e := func() (result error) {
+					if e := w.purgeNativeArchives(ctx, r, run, match, setPhase); e != nil {
+						return e
+					}
 					a, e := prepareRunPipeline(w.runRoot(id, run.ID), run)
 					if e != nil {
 						return e
@@ -421,6 +424,12 @@ func (w *Workspace) executeProtectionPurge(ctx context.Context, i protection.Inc
 							return e
 						}
 						if p, ok := res.(interface {
+							PurgeProtection(context.Context, []protection.Entry, []protection.Target) error
+						}); ok {
+							if e = p.PurgeProtection(ctx, i.Entries, i.Targets); e != nil {
+								return e
+							}
+						} else if p, ok := res.(interface {
 							PurgeMatching(context.Context, func(string) bool) error
 						}); ok {
 							if e = p.PurgeMatching(ctx, match); e != nil {
@@ -586,6 +595,12 @@ func (w *Workspace) executeProtectionPurge(ctx context.Context, i protection.Inc
 							return e
 						}
 						if v, ok := res.(interface {
+							VerifyProtection(context.Context, []protection.Entry, []protection.Target) error
+						}); ok {
+							if e = v.VerifyProtection(ctx, i.Entries, i.Targets); e != nil {
+								return e
+							}
+						} else if v, ok := res.(interface {
 							VerifyNoMatches(context.Context, func(string) bool) error
 						}); ok {
 							if e = v.VerifyNoMatches(ctx, match); e != nil {

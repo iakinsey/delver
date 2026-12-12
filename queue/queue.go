@@ -20,6 +20,15 @@ type OutputStore interface {
 	SaveOutputs(types.Message, []types.Message) error
 }
 
+// AtomicDelivery is optional. A native queue may durably transfer all outputs
+// and complete its input in one commit when the destination shares its store.
+// Returning false must have no effects; ordinary Queue/OutputStore implementations
+// retain their existing delivery protocol. Returning true means all effects are
+// durable and EndTransaction must not be called again for that delivery.
+type AtomicDelivery interface {
+	CommitDelivery(context.Context, types.Message, []types.Message, Queue, int) (bool, error)
+}
+
 func PutContext(ctx context.Context, q Queue, msg types.Message, priority int) error {
 	if err := ctx.Err(); err != nil {
 		return err

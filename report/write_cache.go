@@ -9,11 +9,28 @@ import (
 // never transaction state or URL identities across deliveries.
 type writeCache struct {
 	hosts      map[string]int64
+	normalized map[string]normalizedReportURL
+	edges      map[[2]int64]bool
 	statements map[string]*sql.Stmt
 }
 
+type normalizedReportURL struct {
+	uri, host string
+}
+
+func (c *writeCache) normalize(raw string) (string, string, error) {
+	if known, ok := c.normalized[raw]; ok {
+		return known.uri, known.host, nil
+	}
+	uri, host, err := Normalize(raw)
+	if err == nil {
+		c.normalized[raw] = normalizedReportURL{uri, host}
+	}
+	return uri, host, err
+}
+
 func newWriteCache() *writeCache {
-	return &writeCache{hosts: map[string]int64{}, statements: map[string]*sql.Stmt{}}
+	return &writeCache{hosts: map[string]int64{}, normalized: map[string]normalizedReportURL{}, edges: map[[2]int64]bool{}, statements: map[string]*sql.Stmt{}}
 }
 func (c *writeCache) close() {
 	for _, stmt := range c.statements {

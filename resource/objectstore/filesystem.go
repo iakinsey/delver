@@ -104,6 +104,21 @@ func (s *filesystemObjectStore) Reconcile(retained map[types.UUID]bool) error {
 	}
 	return s.VerifyRetained(retained)
 }
+
+// ReconciliationRequired is checked before workers start. An empty store has
+// nothing to collect; retained queue history need not be decoded to prove it.
+func (s *filesystemObjectStore) ReconciliationRequired() (bool, error) {
+	dir, err := os.Open(s.Path)
+	if err != nil {
+		return false, err
+	}
+	defer dir.Close()
+	entries, err := dir.ReadDir(1)
+	if err != nil && err != io.EOF {
+		return false, err
+	}
+	return len(entries) > 0, nil
+}
 func (s *filesystemObjectStore) VerifyRetained(retained map[types.UUID]bool) error {
 	dir, e := os.Open(s.Path)
 	if e != nil {

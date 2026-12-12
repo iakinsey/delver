@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"github.com/iakinsey/delver/api"
 	"github.com/iakinsey/delver/application"
+	"github.com/iakinsey/delver/originfrontier/crawler"
 	ui "github.com/iakinsey/delver/web"
 	"html"
 	"io"
@@ -30,8 +31,15 @@ import (
 )
 
 func main() {
+	crawler.RegisterNative()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	if os.Getenv("DELVER_WORKSPACE_FIXTURE_MODE") == "frontier-ceiling" {
+		if err := runFrontierCeilingFixture(ctx); err != nil {
+			panic(err)
+		}
+		return
+	}
 	root := os.Getenv("DELVER_WORKSPACE_FIXTURE_ROOT")
 	var err error
 	if root == "" {

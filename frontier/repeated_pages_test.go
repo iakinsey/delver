@@ -492,8 +492,20 @@ func TestRepeatedDispatchSharePhaseSurvivesRestart(t *testing.T) {
 	step, err := s.RepeatedDispatchStep()
 	require.NoError(t, err)
 	require.EqualValues(t, 99, step)
-	page, err := s.ScanCandidates(ctx, "breadth_first", ScanCursor{}, 1)
-	require.NoError(t, err)
+	// Deleted reservation keys consume bounded scan work, not a dispatch turn.
+	cursor := ScanCursor{}
+	var page CandidatePage
+	for pass := 0; pass < 110; pass++ {
+		page, err = s.ScanCandidates(ctx, "breadth_first", cursor, 1)
+		require.NoError(t, err)
+		if len(page.Candidates) > 0 {
+			break
+		}
+		cursor = page.Cursor
+		step, err = s.RepeatedDispatchStep()
+		require.NoError(t, err)
+		require.EqualValues(t, 99, step)
+	}
 	require.Len(t, page.Candidates, 1)
 	require.Equal(t, "http://repeated-next.test/", page.Candidates[0].Request.URI)
 }

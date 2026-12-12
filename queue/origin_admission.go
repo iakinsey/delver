@@ -24,6 +24,7 @@ func (s *crawlQueue) SetOriginAdmission(c *flow.Controller, local, window, hard 
 	if s.origins != nil {
 		return
 	}
+	s.observer.Store(c)
 	s.origins = c.OriginAccount(s.params.Path, local)
 	s.origins.SetHardLimit(hard)
 	s.admission.mu.Lock()
@@ -84,6 +85,16 @@ func (s *crawlQueue) PublicationReady(request message.FetcherRequest) (bool, err
 	}
 	return s.origins.PublicationReady(id, origin), nil
 }
+
+// Optional origin-first hint. It neither owns a message nor takes a permit.
+func (s *crawlQueue) PublicationOriginCapacity(origin string) (int, error) {
+	s.originMu.RLock()
+	defer s.originMu.RUnlock()
+	if s.origins == nil {
+		return int(^uint(0) >> 1), nil
+	}
+	return s.origins.PublicationCapacity(origin), nil
+}
 func (s *crawlQueue) TryPublication(request message.FetcherRequest) (func(), bool, error) {
 	if s.origins == nil {
 		return func() {}, true, nil
@@ -106,6 +117,22 @@ func (s *crawlQueue) PublicationState() (int64, int64, error) {
 		}
 		return n, n, nil
 	}
+	// Startup reconciliation establishes the exact committed count. Native
+	// mutations publish their count delta only after synchronous commit, so
+	// this hint need not start a new Badger view behind an in-flight fsync.
+	s.dbMu.RLock()
+	if s.closed {
+		s.dbMu.RUnlock()
+		return 0, 0, badger.ErrDBClosed
+	}
+	ready, raw := s.publicationCountReady.Load(), s.publicationOutstanding.Load()
+	s.dbMu.RUnlock()
+	if ready {
+		if raw < 0 {
+			return 0, 0, fmt.Errorf("invalid outstanding request count")
+		}
+		return s.origins.Occupancy(), raw, nil
+	}
 	counts, err := s.Counts()
 	if err != nil {
 		return 0, 0, err
@@ -117,12 +144,28 @@ func (s *crawlQueue) originCandidate(ctx context.Context) ([]byte, *types.Messag
 	var key []byte
 	var next *types.Message
 	var release func()
+	// Keep the last seek position while empty. Read the durable count in the
+	// same snapshot; callers already hold dbMu, so do not recursively call Counts.
 	err := s.db.View(func(tx *badger.Txn) error {
+		item, err := tx.Get([]byte("count\x00" + s.params.CrawlID + "\x00pending"))
+		if err == nil {
+			var pending int64
+			if err := item.Value(func(b []byte) error { return json.Unmarshal(b, &pending) }); err != nil {
+				return err
+			}
+			if pending == 0 {
+				return nil
+			}
+		} else if err != badger.ErrKeyNotFound {
+			return err
+		}
+
 		opts := badger.DefaultIteratorOptions
 		opts.PrefetchValues = false
+		prefix := []byte("pending\x00" + s.params.CrawlID + "\x00")
+		opts.Prefix = prefix
 		it := tx.NewIterator(opts)
 		defer it.Close()
-		prefix := []byte("pending\x00" + s.params.CrawlID + "\x00")
 		start := prefix
 		if len(s.originCursor) > 0 {
 			start = append(append([]byte{}, s.originCursor...), 0)
@@ -226,7 +269,7 @@ func (s *crawlQueue) performOrigins(ctx context.Context) {
 		release := func() { hostRelease(); executionRelease() }
 		claimed := false
 		err = s.policy.GuardPayload(next.Message, func() error {
-			return s.dispatchUpdate(func(tx *badger.Txn) error {
+			claim := func(tx *badger.Txn) error {
 				item, e := tx.Get(key)
 				if e == badger.ErrKeyNotFound {
 					return nil
@@ -241,17 +284,39 @@ func (s *crawlQueue) performOrigins(ctx context.Context) {
 				if record.State != "pending" || record.Message.ID != next.ID || !bytes.Equal(record.Message.Message, next.Message) {
 					return nil
 				}
-				record.State = "leased"
-				data, e := json.Marshal(record)
-				if e != nil {
-					return e
-				}
-				if e = s.setRecord(tx, key, data); e != nil {
-					return e
+				if !s.residentDelivery {
+					record.State = "leased"
+					data, e := json.Marshal(record)
+					if e != nil {
+						return e
+					}
+					if e = s.setRecord(tx, key, data); e != nil {
+						return e
+					}
 				}
 				claimed = true
 				return nil
-			})
+			}
+			if s.residentDelivery {
+				// Enqueue is already durable. A crash before durable completion
+				// replays this unfinished record, just as recovery of a stored
+				// lease does. Existing resident ownership prevents double delivery.
+				s.dbMu.RLock()
+				defer s.dbMu.RUnlock()
+				if s.closed {
+					return badger.ErrDBClosed
+				}
+				started := time.Now()
+				err := s.db.View(claim)
+				if observer := s.observer.Load(); observer != nil {
+					observer.Measure("request_queue_claim_read", time.Since(started))
+					if err == nil && claimed {
+						observer.Counter("request_queue_resident_claims", 1)
+					}
+				}
+				return err
+			}
+			return s.dispatchUpdate(claim)
 		})
 		if err != nil || !claimed {
 			release()

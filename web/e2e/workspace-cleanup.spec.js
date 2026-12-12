@@ -50,6 +50,10 @@ for (const layout of ["desktop", "mobile"]) {
         .click();
       const editor = page.getByLabel("Worker pipeline JSON", { exact: true });
       const pipeline = JSON.parse(await editor.inputValue());
+      const outputWorker = pipeline.workers.find((w) =>
+        ["frontier_next_processor", "jsonl_sink"].includes(w.type),
+      );
+      expect(outputWorker).toBeTruthy();
       pipeline.resources.push({
         name: "cleanup-gate",
         type: "fixture_cleanup_gate",
@@ -117,15 +121,47 @@ for (const layout of ["desktop", "mobile"]) {
       });
       await expect(page.locator(".crawl-state")).toHaveText("running");
       const before = (await api(request, "detail", { crawl_id: record.id }))
-        .runtime.runtime.workers.save.processed;
+        .runtime.runtime.workers[outputWorker.name].processed;
       await expect
         .poll(
           async () =>
             (await api(request, "detail", { crawl_id: record.id })).runtime
-              .runtime.workers.save.processed,
+              .runtime.workers[outputWorker.name].processed,
           { timeout: 15000 },
         )
         .toBeGreaterThan(before + 2);
+      // Unrelated compact reads remain usable while physical deletion is held.
+      await page
+        .getByRole("navigation", { name: "Crawl views" })
+        .getByRole("button", { name: "Logs", exact: true })
+        .click();
+      await expect(
+        page.getByRole("region", { name: "Saved crawl records" }),
+      ).toBeVisible();
+      await expect(page.locator("tbody tr").first()).toBeVisible();
+      await expect(page.getByRole("alert")).toHaveCount(0);
+      const records = await api(request, "records", {
+        crawl_id: record.id,
+        run_id: rid,
+      });
+      expect(records.rows.length).toBeGreaterThan(0);
+      const selectedHost = new URL(records.rows[0].uri).hostname;
+      await page
+        .getByRole("navigation", { name: "Crawl views" })
+        .getByRole("button", { name: "Search", exact: true })
+        .click();
+      await page
+        .getByRole("combobox", { name: "Search host", exact: true })
+        .fill(selectedHost);
+      const hostReady = page.waitForResponse(
+        (response) =>
+          response.url().endsWith("/crawls/host_report") && response.ok(),
+      );
+      await page
+        .getByRole("combobox", { name: "Search host", exact: true })
+        .press("Enter");
+      expect((await (await hostReady).json()).success).toBe(true);
+      await expect(page.getByRole("alert")).toHaveCount(0);
       await page
         .getByRole("navigation", { name: "Crawl views" })
         .getByRole("button", { name: "Network", exact: true })

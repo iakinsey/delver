@@ -11,10 +11,13 @@ import (
 )
 
 type Admission struct {
+	publisherAdmission  bool
 	Reporter            report.Writer
 	Store               frontier.FrontierStore
 	AllowedHostSuffixes []string
 }
+
+func (w *Admission) SetPublisherAdmission(enabled bool) { w.publisherAdmission = enabled }
 
 func (w *Admission) SetReporter(r report.Writer) { w.Reporter = r }
 func (w *Admission) OnComplete()                 {}
@@ -41,6 +44,9 @@ func (w *Admission) OnMessageContext(ctx context.Context, m types.Message) (inte
 	}
 	if err := w.Store.StageDiscovery(ctx, m.ID, []message.FetcherRequest{r}); err != nil {
 		return nil, err
+	}
+	if w.publisherAdmission {
+		return nil, nil
 	}
 	_, err := w.Store.DrainDiscovery(ctx, 128)
 	return nil, err

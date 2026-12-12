@@ -20,3 +20,12 @@ func TestProxyEndpointFailureSeparatedFromDestinationFailure(t *testing.T) {
 		require.True(t, r.Retryable)
 	}
 }
+
+func TestReportStorageDeadlineIsNotDestinationTimeout(t *testing.T) {
+	for _, cause := range []string{"context deadline exceeded", "database is locked", "disk full"} {
+		r := message.FetcherResponse{Error: "Get example: report storage: " + cause}
+		classifyResponse(&r)
+		require.Equal(t, "storage", r.FailureClass)
+		require.True(t, r.Retryable, "failed durable report must retain retry eligibility")
+	}
+}
