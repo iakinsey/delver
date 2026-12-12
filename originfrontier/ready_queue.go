@@ -896,8 +896,8 @@ func (o *readyOwner) run(c *Core, strategy Strategy, limit, maxAttempts int, res
 					completed++
 				} else {
 					e.msg.Attempts++
-					e.msg.LastError = "delivery failed"
-					e.work.LastError = "delivery failed"
+					e.msg.LastError = o.policy.FailureCause(cmd.msg.LastError)
+					e.work.LastError = e.msg.LastError
 					e.work.QueueAttempts = e.msg.Attempts
 					if e.msg.Attempts >= maxAttempts {
 						delete(records, id)
@@ -1252,7 +1252,7 @@ func (q *ReadyQueue) discover(ctx context.Context, requests []message.FetcherReq
 			}
 			w.QueueAttempts = original.Attempts
 			if original.LastError != "" {
-				w.LastError = "delivery failed"
+				w.LastError = q.options.Policy.FailureCause(original.LastError)
 			}
 		}
 		bucket := q.ownerIndex(w.Site)

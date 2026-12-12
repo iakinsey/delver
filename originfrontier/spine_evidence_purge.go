@@ -3,11 +3,14 @@ package originfrontier
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"strings"
 
 	codec "github.com/iakinsey/delver/frontiercodec"
 	"github.com/iakinsey/delver/protection"
+	"github.com/iakinsey/delver/types/message"
 )
 
 func (s *SpineStore) compactCleanupJob(ctx context.Context) ([]byte, error) {
@@ -69,6 +72,31 @@ func (s *SpineStore) inspectCompactEvidencePass(ctx context.Context, after []byt
 		}
 		if bytes.HasPrefix(row.Key, []byte("native/family-cleanup/")) {
 			return compactInspectionPass{}, errors.New("compact family cleanup is pending")
+		}
+		if bytes.HasPrefix(row.Key, []byte(analysisExpiryPrefix)) {
+			if _, _, e := decodeCompletionExpiry(row.Key, row.Value); e != nil {
+				return compactInspectionPass{}, e
+			}
+			pass.scanned++
+			pass.next = bytes.Clone(row.Key)
+			continue
+		}
+		if bytes.HasPrefix(row.Key, []byte(message.AnalysisCompletionPrefix)) {
+			c, e := message.DecodeAnalysisCompletion(row.Value)
+			if e != nil {
+				return compactInspectionPass{}, e
+			}
+			if string(row.Key) != message.AnalysisCompletionPrefix+c.Key || c.CompletedAt == 0 {
+				return compactInspectionPass{}, errors.New("invalid stored analysis completion")
+			}
+			pass.scanned++
+			pass.next = bytes.Clone(row.Key)
+			if match(c.URI) || c.EffectiveURI != "" && match(c.EffectiveURI) {
+				pass.matched = codec.CompactEvidenceInspection{Matched: true, FamilyKey: string(row.Key), ExpectedDigest: fmt.Sprintf("%x", sha256.Sum256(row.Value))}
+				pass.done = false
+				return pass, nil
+			}
+			continue
 		}
 		inspection, err := codec.InspectCompactEvidenceRecord(ctx, reader, row, match)
 		if err != nil {
@@ -151,6 +179,38 @@ func (s *SpineStore) CleanupCompactEvidence(ctx context.Context, match func(stri
 				return errors.New("matching compact metadata lacks a cleanup participant")
 			}
 			selected := pass.matched
+			if strings.HasPrefix(selected.FamilyKey, message.AnalysisCompletionPrefix) {
+				err = s.submitCompactCleanup(ctx, func(v *spineView) ([]codec.Mutation, error) {
+					key := spineEvidenceKey([]byte(selected.FamilyKey))
+					raw, e := s.preparedURLValue(v, key)
+					if e != nil {
+						return nil, e
+					}
+					if len(raw) == 0 {
+						return nil, nil
+					}
+					if fmt.Sprintf("%x", sha256.Sum256(raw)) != selected.ExpectedDigest {
+						return nil, codec.ErrReadChanged
+					}
+					c, e := message.DecodeAnalysisCompletion(raw)
+					if e != nil {
+						return nil, e
+					}
+					rows := []codec.Mutation{{Record: codec.Record{Key: []byte(selected.FamilyKey)}, Delete: true}}
+					if c.ExpiresAt > 0 {
+						rows = append(rows, codec.Mutation{Record: codec.Record{Key: completionExpiryKey(c)}, Delete: true})
+					}
+					return rows, nil
+				})
+				if errors.Is(err, codec.ErrReadChanged) {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				after = pass.next
+				continue
+			}
 			var job []byte
 			if strings.HasPrefix(selected.FamilyKey, "trap/family/") && selected.ExpectedDigest != "" {
 				err = s.submitCompactCleanup(ctx, func(view *spineView) ([]codec.Mutation, error) {

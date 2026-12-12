@@ -183,7 +183,8 @@ func cleanPageOutboxes(ctx context.Context, tx *sql.Tx, event PageEvent, match f
 }
 
 type PageDeliveryState struct {
-	Dispatched bool `json:",omitempty"`
+	LastError  string `json:",omitempty"`
+	Dispatched bool   `json:",omitempty"`
 	MessageID  string
 	Outputs    []types.Message
 	Saved      bool

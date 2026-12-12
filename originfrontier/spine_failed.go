@@ -35,7 +35,7 @@ func spineSlotKey(prefix byte, sequence int64, slot int) []byte {
 
 // Terminal delivery state shares the existing owner's synchronous completion
 // transaction. It is authoritative queue state, never disposable retirement.
-func (b *SpinePageBackend) FailDelivery(ctx context.Context, sequence int64, slot int, id string, _ Work, attempts int) error {
+func (b *SpinePageBackend) FailDelivery(ctx context.Context, sequence int64, slot int, id string, work Work, attempts int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -90,8 +90,8 @@ func (b *SpinePageBackend) FailDelivery(ctx context.Context, sequence int64, slo
 	row := spineFailed{Dispatched: true, MessageID: id, Work: clean.Work, Attempts: attempts, Saved: clean.Saved}
 	row.Work.MessageID = id
 	row.Work.QueueAttempts = attempts
-	row.Work.LastError = "delivery failed"
-	refs := append([]string{row.Work.URL, row.Work.Source, row.Work.Scope}, nativeMetadataURLs(row.Work.Extra)...)
+	row.Work.LastError = b.Store.policy.FailureCause(work.LastError)
+	refs := append([]string{row.Work.URL, row.Work.Source, row.Work.Scope}, nativeMetadataURLs(row.Work.Extra, row.Work.LastError)...)
 	for _, out := range clean.Outputs {
 		if out.MessageType != types.FetcherResponseType {
 			return errors.New("unsupported failed spine output")
@@ -212,6 +212,7 @@ func (b *SpinePageBackend) Failed(ctx context.Context, offset, limit int) ([]que
 		var row struct {
 			MessageID string
 			Attempts  int
+			Work      struct{ LastError string }
 		}
 		if len(iter.Value()) > maximumPageEventBytes {
 			return nil, errors.New("failed spine metadata exceeds byte bound")
@@ -220,7 +221,7 @@ func (b *SpinePageBackend) Failed(ctx context.Context, offset, limit int) ([]que
 			return nil, err
 		}
 		seq := binary.BigEndian.Uint64(key[1:9])
-		out = append(out, queue.FailedRecord{ID: fmt.Sprintf("%d:%d", seq, key[9]), MessageID: row.MessageID, Attempts: row.Attempts, State: "failed", Error: "delivery failed"})
+		out = append(out, queue.FailedRecord{ID: fmt.Sprintf("%d:%d", seq, key[9]), MessageID: row.MessageID, Attempts: row.Attempts, State: "failed", Error: b.Store.policy.FailureCause(row.Work.LastError)})
 	}
 	return out, iter.Error()
 }

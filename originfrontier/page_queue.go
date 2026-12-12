@@ -22,23 +22,26 @@ import (
 )
 
 type PagedQueue struct {
-	auditBusy                 atomic.Bool
-	dispatches                atomic.Int64
-	lifecycleNextCleanup      atomic.Int64
-	lifecycleCleanupRemaining atomic.Int64
-	lifecycleCleanupEmpty     atomic.Uint32
-	lifecycleExpiryTurn       [8]atomic.Uint64
-	lifecyclePending          [8]atomic.Bool
-	lifecycleRevisitAfter     [8]atomic.Pointer[string]
-	lifecycleRevisitTurn      [8]atomic.Uint64
-	lifecycleTurn             atomic.Uint64
-	lifecycleUnavailable      atomic.Int64
-	stoppedCounts             atomic.Pointer[stoppedPageCounts]
-	routingContinuations      [8]atomic.Pointer[routingContinuation]
-	routingStarted            time.Time
-	routingDedicated          atomic.Bool
-	routingWake               chan struct{}
-	backends                  []pageBackend
+	auditBusy                    atomic.Bool
+	dispatches                   atomic.Int64
+	lifecycleNextCleanup         atomic.Int64
+	lifecycleCleanupRemaining    atomic.Int64
+	lifecycleCleanupEmpty        atomic.Uint32
+	lifecycleExpiryTurn          [8]atomic.Uint64
+	lifecyclePending             [8]atomic.Bool
+	lifecycleRevisitAfter        [8]atomic.Pointer[string]
+	lifecycleRevisitTurn         [8]atomic.Uint64
+	lifecycleTurn                atomic.Uint64
+	completionMaintenanceTurn    atomic.Uint64
+	completionMaintenanceAfter   [8]atomic.Pointer[string]
+	completionMaintenancePending [8]atomic.Bool
+	lifecycleUnavailable         atomic.Int64
+	stoppedCounts                atomic.Pointer[stoppedPageCounts]
+	routingContinuations         [8]atomic.Pointer[routingContinuation]
+	routingStarted               time.Time
+	routingDedicated             atomic.Bool
+	routingWake                  chan struct{}
+	backends                     []pageBackend
 	*ReadyQueue
 	pages                                                                                    []pageBackend
 	pageStop, pageDone, pageClosed                                                           chan struct{}
@@ -518,6 +521,9 @@ func (q *PagedQueue) fillPages() {
 						break
 					}
 					w.QueueAttempts = max(w.QueueAttempts, state.Attempts)
+					if state.LastError != "" {
+						w.LastError = q.options.Policy.FailureCause(state.LastError)
+					}
 					rows = append(rows, StoredRequest{Work: w, Outputs: state.Outputs, Saved: state.Saved})
 					refs = append(refs, w.URL, w.Source, w.Scope)
 					for _, out := range state.Outputs {
@@ -603,6 +609,8 @@ func (q *PagedQueue) EndTransaction(m types.Message, success bool) error {
 	if w.URL == "" {
 		return q.ReadyQueue.EndTransaction(m, success)
 	}
+	m.LastError = q.options.Policy.FailureCause(m.LastError)
+	w.LastError = m.LastError
 	finish := func() error {
 		if !success && m.Attempts+1 >= q.options.MaxAttempts {
 			return q.backends[node].FailDelivery(context.Background(), ref.PageSequence, ref.PageSlot, m.ID, w, m.Attempts+1)
@@ -610,6 +618,9 @@ func (q *PagedQueue) EndTransaction(m types.Message, success bool) error {
 		if success {
 			_, err := q.backends[node].Complete(context.Background(), ref.PageSequence, []int{ref.PageSlot})
 			return err
+		}
+		if native, ok := q.backends[node].(*SpinePageBackend); ok {
+			return native.retryDeliveryCause(context.Background(), ref.PageSequence, ref.PageSlot, m.ID, m.Attempts+1, m.LastError)
 		}
 		return q.backends[node].RetryDelivery(context.Background(), ref.PageSequence, ref.PageSlot, m.ID, m.Attempts+1)
 	}

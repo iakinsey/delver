@@ -232,3 +232,54 @@ func TestSpineFailedRecoveryHonorsLateBlocksAndCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestNativeRetryAndTerminalInspectionPreserveBoundedFailureCause(t *testing.T) {
+	ctx := context.Background()
+	_, policy, _ := originTestStore(t)
+	path := filepath.Join(t.TempDir(), "native")
+	s, err := OpenSpineStore(path, "owner", allTestBuckets(), 4, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { s.Close() }()
+	b := &SpinePageBackend{Store: s}
+	w := Work{URL: "http://failure.test/", Origin: "http://failure.test", Site: "failure.test"}
+	pages, err := s.Append(ctx, "input", []Work{w})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq := int64(pages[0].Sequence)
+	cause := "response object: no such file or directory (https://login:password@source.test/page?api_key=private)"
+	want := policy.FailureCause(cause)
+	if err = b.retryDeliveryCause(ctx, seq, 0, "delivery", 1, cause); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = OpenSpineStore(path, "owner", allTestBuckets(), 4, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Store = s
+	rows, err := b.FrameDeliveries(ctx, seq)
+	if err != nil || rows[0].LastError != want || rows[0].Attempts != 1 {
+		t.Fatal(rows, err)
+	}
+	w.LastError = cause
+	if err = b.FailDelivery(ctx, seq, 0, "delivery", w, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = OpenSpineStore(path, "owner", allTestBuckets(), 4, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Store = s
+	failed, err := b.Failed(ctx, 0, 50)
+	if err != nil || len(failed) != 1 || failed[0].Error != want {
+		t.Fatal(failed, err)
+	}
+}

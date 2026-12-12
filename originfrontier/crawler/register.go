@@ -1,16 +1,20 @@
 package crawler
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/iakinsey/delver/application"
+	"github.com/iakinsey/delver/config"
 	"github.com/iakinsey/delver/history"
 	next "github.com/iakinsey/delver/originfrontier"
 	"github.com/iakinsey/delver/originfrontier/capture"
@@ -20,6 +24,7 @@ import (
 	"github.com/iakinsey/delver/report"
 	"github.com/iakinsey/delver/resource/objectstore"
 	"github.com/iakinsey/delver/trap"
+	"github.com/iakinsey/delver/types/message"
 	"github.com/iakinsey/delver/worker"
 	"github.com/iakinsey/delver/worker/extractor"
 )
@@ -310,6 +315,18 @@ func registerPipelineWorkers(private bool) {
 				extractionWorker = extractor.NewCompositeExtractorWorkerWithConfig(extractor.CompositeArgs{Enabled: p.Enabled, ObjectStore: store}, deps.Configuration)
 			}
 			processor := &AnalysisSink{Extraction: extractionWorker, Discovery: &Discovery{Service: target, Reporter: deps.Reporter, Scope: p.Scope, MaxDepth: p.MaxDepth, MaxHops: p.MaxHops, AllowedHostSuffixes: client.AllowedHostSuffixes, Allow: allow, Deny: deny}, Sink: sink, Policy: client.Protection}
+			completions, hasCompletions := target.(message.AnalysisCompletionStore)
+			if supported, ok := target.(interface{ AnalysisCompletionSupported() bool }); ok {
+				hasCompletions = hasCompletions && supported.AnalysisCompletionSupported()
+			}
+			if hasCompletions {
+				scope, e := analysisCompletionScope(raw, deps.Configuration)
+				if e != nil {
+					processor.OnComplete()
+					return nil, e
+				}
+				processor.Completions, processor.CompletionScope = completions, scope
+			}
 			return processor, nil
 		}, application.ContentMetadataOnly, application.ProtectionSupport{ConcurrentCleanup: true, Configuration: func(raw json.RawMessage, _ func(string) bool) (json.RawMessage, error) { return raw, nil }})
 
@@ -413,4 +430,32 @@ func registerPipelineWorkers(private bool) {
 			}
 		}, application.ContentMetadataOnly, application.ProtectionMetadataOnly)
 	}
+}
+
+// Canonical JSON makes key ordering and formatting irrelevant to the processing
+// contract. UseNumber preserves expert configuration integers exactly.
+func analysisCompletionScope(parameters json.RawMessage, configuration config.Config) (string, error) {
+	bodyFields := append([]string(nil), configuration.ContentBodyFields...)
+	sort.Strings(bodyFields)
+	raw, err := json.Marshal(struct {
+		Version        int
+		Parameters     json.RawMessage
+		Configuration  config.Config
+		BodyFields     []string
+		CrawlID, RunID string
+	}{1, parameters, configuration, bodyFields, configuration.RuntimeCrawlID, configuration.RuntimeRunID})
+	if err != nil {
+		return "", err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value interface{}
+	if err = decoder.Decode(&value); err != nil {
+		return "", err
+	}
+	raw, err = json.Marshal(value)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(raw)), nil
 }

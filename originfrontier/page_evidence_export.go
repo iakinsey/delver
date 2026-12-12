@@ -11,11 +11,12 @@ import (
 	codec "github.com/iakinsey/delver/frontiercodec"
 	"github.com/iakinsey/delver/protection"
 	"github.com/iakinsey/delver/site"
+	"github.com/iakinsey/delver/types/message"
 )
 
 // Prefix positions are persisted in administrative cursors. Append new
 // namespaces rather than changing their order.
-var legacyEvidenceExportPrefixes = []string{"native/family-directory/", "repeated/site/", "repeated/member/", "trap/allow/", "trap/blocked/", "trap/gateway/", "trap/gateway-member/"}
+var legacyEvidenceExportPrefixes = []string{"native/family-directory/", "repeated/site/", "repeated/member/", "trap/allow/", "trap/blocked/", "trap/gateway/", "trap/gateway-member/", message.AnalysisCompletionPrefix}
 
 type evidenceExportCursor struct {
 	Shard, Prefix int

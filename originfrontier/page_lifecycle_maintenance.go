@@ -18,6 +18,26 @@ func (q *PagedQueue) PeriodicRevisitsEnabled() bool {
 // Reconciliation and expiry are bounded independently of retained URL history;
 // ordinary selection never waits for the complete reconciliation.
 func (q *PagedQueue) ProcessLifecycleMaintenance(ctx context.Context) (worked bool, err error) {
+	turn := q.completionMaintenanceTurn.Add(1) - 1
+	if turn%8 == 0 && len(q.backends) > 0 && !q.pageClosing.Load() {
+		node := int(turn / 8 % uint64(len(q.backends)))
+		if native, ok := q.backends[node].(*SpinePageBackend); ok {
+			var after []byte
+			if prior := q.completionMaintenanceAfter[node].Load(); prior != nil {
+				after = []byte(*prior)
+			}
+			next, n, e := native.Store.retireAnalysisCompletions(ctx, after, time.Now())
+			if e != nil {
+				return false, e
+			}
+			cursor := string(next)
+			q.completionMaintenanceAfter[node].Store(&cursor)
+			q.completionMaintenancePending[node].Store(len(next) > 0)
+			if n > 0 {
+				return true, nil
+			}
+		}
+	}
 	return q.processLifecycleMaintenanceAt(ctx, time.Now())
 }
 
@@ -201,7 +221,7 @@ func (q *PagedQueue) processLifecycleMaintenanceAt(ctx context.Context, now time
 // across its other bounded turns, rather than waiting seconds per migration page.
 func (q *PagedQueue) LifecycleMaintenancePending() bool {
 	for i := range q.lifecyclePending {
-		if q.lifecyclePending[i].Load() {
+		if q.lifecyclePending[i].Load() || q.completionMaintenancePending[i].Load() {
 			return true
 		}
 	}

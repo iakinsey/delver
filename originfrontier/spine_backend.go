@@ -195,6 +195,9 @@ func (b *SpinePageBackend) FrameDeliveries(ctx context.Context, sequence int64) 
 	return out, iter.Error()
 }
 func (b *SpinePageBackend) changeDelivery(ctx context.Context, sequence int64, slot int, id string, outputs []types.Message, save bool, attempt int) error {
+	return b.changeDeliveryCause(ctx, sequence, slot, id, outputs, save, attempt, "")
+}
+func (b *SpinePageBackend) changeDeliveryCause(ctx context.Context, sequence int64, slot int, id string, outputs []types.Message, save bool, attempt int, cause string) error {
 	if sequence < 1 || slot < 0 || slot >= 128 || id == "" || len(nativeMetadataURLs(id)) > 0 {
 		return errors.New("invalid spine delivery")
 	}
@@ -206,7 +209,8 @@ func (b *SpinePageBackend) changeDelivery(ctx context.Context, sequence int64, s
 		return protection.ErrBlocked
 	}
 	work := frame.Work[slot]
-	refs := []string{work.URL, work.Source, work.Scope}
+	cause = b.Store.policy.FailureCause(cause)
+	refs := append([]string{work.URL, work.Source, work.Scope}, nativeMetadataURLs(cause)...)
 	var clean []types.Message
 	if save {
 		for _, out := range outputs {
@@ -268,6 +272,12 @@ func (b *SpinePageBackend) changeDelivery(ctx context.Context, sequence int64, s
 				}
 				state.Outputs = clean
 				state.Saved = true
+			}
+			if attempt > state.Attempts {
+				state.LastError = cause
+				if err = b.Store.requirePreparedFormat(view, batch, 30); err != nil {
+					return err
+				}
 			}
 			state.Attempts = max(state.Attempts, attempt)
 			raw, err = json.Marshal(state)
@@ -351,4 +361,11 @@ func (b *SpinePageBackend) nextClassPage(ctx context.Context, origin string, str
 		return int64(candidate.Sequence), true, nil
 	}
 	return 0, false, errors.New("origin page references exceed bounded read-ahead")
+}
+
+func (b *SpinePageBackend) retryDeliveryCause(ctx context.Context, sequence int64, slot int, id string, attempt int, cause string) error {
+	if attempt < 1 {
+		return errors.New("invalid spine attempt")
+	}
+	return b.changeDeliveryCause(ctx, sequence, slot, id, nil, false, attempt, cause)
 }

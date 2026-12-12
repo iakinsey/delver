@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/iakinsey/delver/repetition"
 	"github.com/iakinsey/delver/site"
+	"github.com/iakinsey/delver/types/message"
 	"io"
 	"net"
 	"sort"
@@ -34,6 +35,7 @@ type ReplayDetectorPage struct {
 }
 
 var replayDetectorPrefixes = []string{
+	message.AnalysisCompletionPrefix,
 	"trap/allow/", "trap/blocked/", "trap/family/", "trap/band/", "trap/gateway/", "trap/gateway-member/", "trap/evidence-receipt/", "trap/projection-receipt/",
 	"repeated/band/", "repeated/bucket/", "repeated/family/", "repeated/site/", "repeated/page/", "repeated/source/", "repeated/member/", "repeated/coverage/", "repeated/projection/",
 }
@@ -53,7 +55,7 @@ func (s *Store) replayDetectorRecords(ctx context.Context, after string, limit i
 	out.After = after
 	prefixes := append([]string(nil), replayDetectorPrefixes...)
 	if migration {
-		prefixes = []string{"repeated/family/", "repeated/member/", "repeated/site/", "trap/family/", "trap/gateway/", "trap/gateway-member/"}
+		prefixes = []string{"repeated/family/", "repeated/member/", "repeated/site/", "trap/family/", "trap/gateway/", "trap/gateway-member/", message.AnalysisCompletionPrefix}
 	}
 	sort.Strings(prefixes)
 	err = s.view(func(tx *badger.Txn) error {
@@ -154,6 +156,16 @@ func (s *Store) replayDetectorRecords(ctx context.Context, after string, limit i
 // through an otherwise allowed namespace.
 // ValidateReplayDetectorRecord rejects undeclared fields before offline conversion.
 func ValidateReplayDetectorRecord(key string, raw []byte) error {
+	if strings.HasPrefix(key, message.AnalysisCompletionPrefix) {
+		c, e := message.DecodeAnalysisCompletion(raw)
+		if e != nil {
+			return e
+		}
+		if c.CompletedAt == 0 || key != message.AnalysisCompletionPrefix+c.Key {
+			return errors.New("invalid completion restore identity")
+		}
+		return nil
+	}
 	var target interface{}
 	switch {
 	case strings.HasPrefix(key, "trap/family/"):

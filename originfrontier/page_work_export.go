@@ -228,6 +228,9 @@ func (s *WorkExport) pending(ctx context.Context, shard workExportShard, cursor 
 	}
 	row.Work.MessageID = delivery.MessageID
 	row.Work.QueueAttempts = max(row.Work.QueueAttempts, delivery.Attempts)
+	if delivery.LastError != "" {
+		row.Work.LastError = delivery.LastError
+	}
 	row.Saved, row.Outputs = delivery.Saved, delivery.Outputs
 	row.Dispatched = delivery.Dispatched
 	return row, true, ctx.Err()

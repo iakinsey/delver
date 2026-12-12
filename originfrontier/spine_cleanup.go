@@ -87,6 +87,9 @@ func (b *SpinePageBackend) Cleanup(ctx context.Context, after int64, match func(
 				if e != nil {
 					return e
 				}
+				if state.LastError != "" {
+					work[slot].LastError = state.LastError
+				}
 				clean, drop, change, e := cleanStoredRequest(StoredRequest{Work: work[slot], Outputs: state.Outputs, Saved: state.Saved}, match)
 				if e != nil {
 					return e
@@ -119,6 +122,7 @@ func (b *SpinePageBackend) Cleanup(ctx context.Context, after int64, match func(
 						rewritten++
 						if present {
 							state.Outputs, state.Saved = clean.Outputs, clean.Saved
+							state.LastError = clean.Work.LastError
 							encoded, e := json.Marshal(state)
 							if e != nil {
 								return e

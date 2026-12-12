@@ -52,7 +52,7 @@ func (s *Store) PurgeMatching(ctx context.Context, match func(string) bool) erro
 	if err := s.purgeRepeated(ctx, match); err != nil {
 		return err
 	}
-	for _, prefix := range []string{"u/", "mc/url/", "staged/", "revisit/", "e/", "retry/", "trap/", "cool/", "failures/", "reward/", "site_reward/", "budget/site/", "site_pending/"} {
+	for _, prefix := range []string{"u/", "mc/url/", "staged/", "revisit/", "e/", "retry/", "trap/", "cool/", "failures/", "reward/", "site_reward/", "budget/site/", "site_pending/", message.AnalysisCompletionPrefix} {
 		cursor := ""
 		for {
 			if e := ctx.Err(); e != nil {
@@ -75,6 +75,19 @@ func (s *Store) PurgeMatching(ctx context.Context, match func(string) bool) erro
 					last = key
 					count++
 					switch prefix {
+					case message.AnalysisCompletionPrefix:
+						var c message.AnalysisCompletion
+						if e := read(tx, key, &c); e != nil {
+							return e
+						}
+						if e := c.Validate(); e != nil {
+							return e
+						}
+						if match(c.URI) || c.EffectiveURI != "" && match(c.EffectiveURI) {
+							if e := tx.Delete([]byte(key)); e != nil {
+								return e
+							}
+						}
 					case "u/", "mc/url/":
 						var c Candidate
 						if e := readStored(tx, key, &c); e != nil {

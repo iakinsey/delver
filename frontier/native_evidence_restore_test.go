@@ -3,7 +3,10 @@ package frontier
 import (
 	"context"
 	"encoding/json"
+	"github.com/iakinsey/delver/types"
+	"github.com/iakinsey/delver/types/message"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/dgraph-io/badger/v3"
@@ -56,4 +59,39 @@ func TestNativeEvidenceRestorePreservesLargeIDsExemptionsAndPolicy(t *testing.T)
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	require.ErrorIs(t, source.RestoreNativeEvidence(canceled, "restore", "cancelled", rows), context.Canceled)
+}
+
+func TestNativeEvidenceRestoreAndPurgeCompletionReceipts(t *testing.T) {
+	ctx := context.Background()
+	params := StoreParams{Path: t.TempDir()}
+	initial, e := OpenStore(params)
+	require.NoError(t, e)
+	require.NoError(t, initial.Close())
+	source, e := OpenMigrationSource(params)
+	require.NoError(t, e)
+	defer source.Close()
+	policy, e := protection.Open(filepath.Join(t.TempDir(), "policy.sqlite"))
+	require.NoError(t, e)
+	defer policy.Close()
+	source.SetProtection(policy)
+	m, e := types.NewMessage(message.FetcherResponse{FetcherRequest: message.FetcherRequest{URI: "http://receipt.test/page", RequestID: "request"}, StoreKey: "body"}, types.FetcherResponseType)
+	require.NoError(t, e)
+	c, e := message.NewAnalysisCompletion(m, strings.Repeat("a", 64))
+	require.NoError(t, e)
+	c.CompletedAt = 1
+	raw, e := json.Marshal(c)
+	require.NoError(t, e)
+	key := message.AnalysisCompletionPrefix + c.Key
+	rows := []ReplayDetectorRecord{{Key: key, Value: raw}}
+	require.NoError(t, source.RestoreNativeEvidence(ctx, "restore", "receipts", rows))
+	require.NoError(t, source.store.view(func(tx *badger.Txn) error {
+		var got message.AnalysisCompletion
+		require.NoError(t, read(tx, key, &got))
+		require.Equal(t, c, got)
+		return nil
+	}))
+	match := func(uri string) bool { return uri == c.URI }
+	require.Error(t, source.store.VerifyNoMatches(ctx, match))
+	require.NoError(t, source.store.PurgeMatching(ctx, match))
+	require.NoError(t, source.store.VerifyNoMatches(ctx, match))
 }

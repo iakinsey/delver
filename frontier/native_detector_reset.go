@@ -10,7 +10,7 @@ import (
 // Keep numeric page/source references, replay receipts and cumulative coverage.
 // The native snapshot replaces only authoritative detector state and lookups.
 // Positions are persisted: append namespaces instead of reordering them.
-var nativeRetiredDetectorPrefixes = []string{"trap/allow/", "trap/blocked/", "trap/family/", "trap/band/", "trap/gateway/", "trap/gateway-member/", "repeated/band/", "repeated/bucket/", "repeated/family/", "repeated/site/", "repeated/member/"}
+var nativeRetiredDetectorPrefixes = []string{"trap/allow/", "trap/blocked/", "trap/family/", "trap/band/", "trap/gateway/", "trap/gateway-member/", "repeated/band/", "repeated/bucket/", "repeated/family/", "repeated/site/", "repeated/member/", "analysis/completed/"}
 
 type nativeDetectorResetCursor struct {
 	Prefix int

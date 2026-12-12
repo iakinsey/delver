@@ -1048,6 +1048,14 @@
     {
       "file": "workspace-origin-frontier.spec.js",
       "title": "native frontier migration preserves the run across restart mobile"
+    },
+    {
+      "file": "analysis-failure-diagnostics.spec.js",
+      "title": "native failure cause is inspectable desktop"
+    },
+    {
+      "file": "analysis-failure-diagnostics.spec.js",
+      "title": "native failure cause is inspectable mobile"
     }
   ]
 }

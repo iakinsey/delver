@@ -14,6 +14,7 @@ import (
 	codec "github.com/iakinsey/delver/frontiercodec"
 	"github.com/iakinsey/delver/repetition"
 	"github.com/iakinsey/delver/site"
+	"github.com/iakinsey/delver/types/message"
 )
 
 // ImportLegacyDetectorRecord is an administrative capability, not a worker
@@ -35,6 +36,12 @@ func (q *PagedQueue) ImportLegacyDetectorRecord(ctx context.Context, operation s
 	}
 	var bucket int
 	switch {
+	case strings.HasPrefix(row.Key, message.AnalysisCompletionPrefix):
+		c, err := message.DecodeAnalysisCompletion(row.Value)
+		if err != nil {
+			return err
+		}
+		bucket = readyBucket(site.Key(c.URI), 4096)
 	case strings.HasPrefix(row.Key, "repeated/family/"):
 		bucket = RepeatedFamilyBucket(strings.TrimPrefix(row.Key, "repeated/family/"))
 	case strings.HasPrefix(row.Key, "trap/family/"):
@@ -101,6 +108,16 @@ func (s *SpineStore) importLegacyDetectorRecord(ctx context.Context, operation s
 		rows, e = codec.PrepareLegacyRepeatedFamily(ctx, reader, operation, row)
 	case strings.HasPrefix(row.Key, "trap/family/"):
 		rows, e = codec.PrepareLegacyTrapFamily(ctx, row)
+	case strings.HasPrefix(row.Key, message.AnalysisCompletionPrefix):
+		c, err := message.DecodeAnalysisCompletion(row.Value)
+		if err != nil {
+			e = err
+			break
+		}
+		rows = []codec.Mutation{{Record: codec.Record{Key: []byte(row.Key), Value: bytes.Clone(row.Value)}}}
+		if c.ExpiresAt > 0 {
+			rows = append(rows, codec.Mutation{Record: codec.Record{Key: completionExpiryKey(c), Value: []byte(c.Key)}})
+		}
 	case strings.HasPrefix(row.Key, "trap/gateway/"), strings.HasPrefix(row.Key, "trap/gateway-member/"):
 		rows = []codec.Mutation{{Record: codec.Record{Key: []byte(row.Key), Value: bytes.Clone(row.Value)}}}
 	case strings.HasPrefix(row.Key, "repeated/site/"):
@@ -222,7 +239,11 @@ func (s *SpineStore) importLegacyDetectorRecord(ctx context.Context, operation s
 					return e
 				}
 			}
-			return s.requirePreparedFormat(v, b, 29)
+			version := 29
+			if strings.HasPrefix(row.Key, message.AnalysisCompletionPrefix) {
+				version = 30
+			}
+			return s.requirePreparedFormat(v, b, version)
 		}}).err
 	}
 	for n := 0; n < len(parts); n += 128 {

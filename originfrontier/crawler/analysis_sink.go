@@ -13,18 +13,21 @@ import (
 	"github.com/iakinsey/delver/repetition"
 	"github.com/iakinsey/delver/report"
 	"github.com/iakinsey/delver/types"
+	"github.com/iakinsey/delver/types/message"
 	"github.com/iakinsey/delver/worker"
 	"sync/atomic"
 	"time"
 )
 
 type AnalysisSink struct {
-	controller *flow.Controller
-	Extraction worker.Worker
-	Discovery  worker.Worker
-	Sink       worker.Worker
-	Policy     *protection.Policy
-	policy     atomic.Pointer[protection.Policy]
+	controller      *flow.Controller
+	Extraction      worker.Worker
+	Discovery       worker.Worker
+	Sink            worker.Worker
+	Policy          *protection.Policy
+	Completions     message.AnalysisCompletionStore
+	CompletionScope string
+	policy          atomic.Pointer[protection.Policy]
 }
 
 func (w *AnalysisSink) OnMessage(m types.Message) (interface{}, error) {
@@ -47,6 +50,20 @@ func (w *AnalysisSink) OnMessageContext(ctx context.Context, m types.Message) (o
 	if err = policy.CheckPayload(m.Message); err != nil {
 		return nil, err
 	}
+	var completion *message.AnalysisCompletion
+	if w.Completions != nil {
+		c, e := message.NewAnalysisCompletion(m, w.CompletionScope)
+		if e != nil && !errors.Is(e, message.ErrAnalysisCompletionUnavailable) {
+			return nil, e
+		}
+		if e == nil {
+			completion = &c
+			done, e := w.Completions.AnalysisCompleted(ctx, c)
+			if e != nil || done {
+				return nil, e
+			}
+		}
+	}
 	fence := policy.WriteFence()
 	var extractionErr error
 	if w.Extraction != nil {
@@ -55,6 +72,16 @@ func (w *AnalysisSink) OnMessageContext(ctx context.Context, m types.Message) (o
 		result, extractionErr = callAnalysisWorker(ctx, w.Extraction, m)
 		if w.controller != nil {
 			w.controller.Measure("frontier_extraction", time.Since(at))
+		}
+		// Another lease may finish while this extraction opens the object.
+		// Aggregated extractor errors need not preserve os.ErrNotExist, so
+		// recheck durable proof for every extraction failure, including a
+		// partial result. Without proof the original failure remains visible.
+		if extractionErr != nil && completion != nil {
+			done, e := w.Completions.AnalysisCompleted(ctx, *completion)
+			if e != nil || done {
+				return nil, e
+			}
 		}
 		if result == nil {
 			return nil, extractionErr
@@ -70,6 +97,7 @@ func (w *AnalysisSink) OnMessageContext(ctx context.Context, m types.Message) (o
 		return nil, err
 	}
 	// Discovery owns its fences. Do not hold the sink fence recursively around it.
+	sinkCommitted := false
 	err = policy.GuardPayload(m.Message, func() error {
 		if err := fence(); err != nil {
 			return err
@@ -84,11 +112,17 @@ func (w *AnalysisSink) OnMessageContext(ctx context.Context, m types.Message) (o
 		m.Message = clean
 		at := time.Now()
 		out, e = callAnalysisWorker(ctx, w.Sink, m)
+		sinkCommitted = e == nil
 		if w.controller != nil {
 			w.controller.Measure("frontier_result_write", time.Since(at))
 		}
 		return e
 	})
+	if err == nil && extractionErr == nil && sinkCommitted && completion != nil {
+		if err = fence(); err == nil {
+			err = w.Completions.CompleteAnalysis(ctx, *completion)
+		}
+	}
 	return out, errors.Join(err, extractionErr)
 }
 func (w *AnalysisSink) OnComplete() {

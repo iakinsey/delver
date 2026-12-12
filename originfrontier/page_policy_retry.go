@@ -38,5 +38,7 @@ func (q *PagedQueue) cleanRetryReferences(m types.Message, w Work, node int, ref
 	if err != nil {
 		return m, w, err
 	}
+	m.LastError = q.options.Policy.FailureCause(m.LastError)
+	updated.LastError = m.LastError
 	return m, updated, nil
 }
