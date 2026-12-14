@@ -121,6 +121,9 @@ func (s *Store) nextRequestID() types.UUID {
 func Normalize(raw, base string) (string, error) { return frontiermodel.Normalize(raw, base) }
 
 func OpenStore(p StoreParams) (*Store, error) {
+	if p.Traps != nil && p.Traps.Enabled && p.Traps.Expanded.Enabled {
+		return nil, fmt.Errorf("expanded trap detection requires a native origin frontier")
+	}
 	return openStore(p, true)
 }
 

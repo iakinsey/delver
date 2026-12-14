@@ -61,7 +61,12 @@ type readyRecord struct {
 	purged        bool
 	release       func()
 }
+type readySurveyAdmission struct {
+	admit func(context.Context, Work) (bool, error)
+}
 type readyCommand struct {
+	pattern           string
+	surveyExplore     bool
 	migrationPosition int  // bounded source position; never persisted or sent to a worker
 	recheckCompleted  bool // finite dedup uses authoritative lifecycle state
 	hintObservation   *visitHintObservation
@@ -138,6 +143,7 @@ type readyDispatchAdmission struct {
 	claim func(context.Context, Work) (bool, error)
 }
 type ReadyQueue struct {
+	surveyAdmission           atomic.Pointer[readySurveyAdmission]
 	dispatchAdmission         atomic.Pointer[readyDispatchAdmission]
 	originAdmission           atomic.Pointer[readyOriginAdmission]
 	urlEligibility            atomic.Pointer[readyURLEligibility]
@@ -283,7 +289,7 @@ func newOriginReadyQueue(cores []*Core, options ReadyQueueOptions) (*ReadyQueue,
 		return nil, errors.New("protection and pending budget required")
 	}
 	switch options.Strategy {
-	case BreadthFirst, DepthFirst, HostDiverse, Adaptive:
+	case BreadthFirst, DepthFirst, HostDiverse, Adaptive, TrapSurvey:
 	default:
 		return nil, errors.New("unsupported traversal")
 	}
@@ -308,6 +314,17 @@ func newOriginReadyQueue(cores []*Core, options ReadyQueueOptions) (*ReadyQueue,
 			if err := c.enableClasses(); err != nil {
 				return nil, err
 			}
+		}
+	}
+	if options.Strategy == TrapSurvey {
+		if options.Traps == nil || !options.Traps.Enabled || !options.Traps.Expanded.Enabled {
+			return nil, errors.New("trap survey requires expanded trap detection")
+		}
+		for _, c := range cores {
+			if err := c.enableSurvey(); err != nil {
+				return nil, err
+			}
+			setCoreSurveyShare(c, options.Traps.Survey.Effective().ExplorationPercent)
 		}
 	}
 	for i, c := range cores {
@@ -692,12 +709,19 @@ func (o *readyOwner) run(c *Core, strategy Strategy, limit, maxAttempts int, res
 				}
 			}
 		case "plan":
+			selectedStrategy := strategy
+			if strategy == TrapSurvey {
+				selectedStrategy = trapSurveyInvestigate
+				if cmd.surveyExplore {
+					selectedStrategy = trapSurveyExplore
+				}
+			}
 			var rows []Work
 			var err error
 			if c.classes != nil {
-				rows, err = c.PeekClass(strategy, 1, cmd.availability.Overrides, cmd.class, cmd.availability.DefaultCredit)
+				rows, err = c.PeekClass(selectedStrategy, 1, cmd.availability.Overrides, cmd.class, cmd.availability.DefaultCredit)
 			} else {
-				rows, err = c.Peek(strategy, 1, cmd.availability.Overrides, cmd.availability.DefaultCredit)
+				rows, err = c.Peek(selectedStrategy, 1, cmd.availability.Overrides, cmd.availability.DefaultCredit)
 			}
 			a.err = err
 			if len(rows) > 0 {
@@ -914,6 +938,51 @@ func (o *readyOwner) run(c *Core, strategy Strategy, limit, maxAttempts int, res
 				delete(records, cmd.work.ID)
 			}
 
+		case "survey_priority":
+			shape, e := trap.Shape(cmd.work.URL)
+			if e != nil {
+				a.err = e
+				break
+			}
+			for _, id := range c.originIDs(cmd.work.Origin) {
+				entry := c.entries[id]
+				if entry == nil {
+					continue
+				}
+				p, e := trap.Shape(entry.work.URL)
+				if e == nil && p.Pattern == shape.Pattern {
+					if e = c.SetSurveyClassification(id, cmd.work.SurveyPriority, cmd.work.SurveyFamily); e != nil {
+						a.err = e
+						break
+					}
+					if record := records[id]; record != nil {
+						record.work.SurveyPriority = cmd.work.SurveyPriority
+						record.work.SurveyFamily = cmd.work.SurveyFamily
+					}
+				}
+			}
+		case "cool_pattern":
+			pattern := cmd.pattern
+			if pattern == "" {
+				shape, err := trap.Shape(cmd.work.URL)
+				if err != nil {
+					a.err = err
+					break
+				}
+				pattern = shape.Pattern
+			}
+			for _, id := range c.originIDs(cmd.work.Origin) {
+				e := c.entries[id]
+				if e == nil {
+					continue
+				}
+				p, err := trap.Shape(e.work.URL)
+				if err == nil && p.Pattern == pattern {
+					c.Remove(id)
+					delete(records, id)
+				}
+			}
+			cacheEpoch++
 		case "cool_origin":
 			for _, id := range c.originIDs(cmd.work.Origin) {
 				c.Remove(id)
@@ -1471,6 +1540,7 @@ func (q *ReadyQueue) deliver() {
 		capacityWait := time.Duration(0)
 		delivered := false
 		selectionRecorded := false
+		forceSurveyExplore := false
 		for tries := 0; tries < 128; tries++ {
 			begin := time.Now()
 			type head struct {
@@ -1485,7 +1555,7 @@ func (q *ReadyQueue) deliver() {
 				replies := make([]<-chan readyAnswer, len(q.owners))
 				for i, o := range q.owners {
 					cached := false
-					if page := o.heads.Load(); page != nil {
+					if page := o.heads.Load(); page != nil && q.options.Strategy != TrapSurvey {
 						candidates := page.heads
 						if class >= 0 {
 							candidates = page.classes[class]
@@ -1508,7 +1578,7 @@ func (q *ReadyQueue) deliver() {
 						}
 					}
 					if !cached {
-						replies[i], _ = o.submit(ctx, readyCommand{kind: "plan", availability: availability, class: class})
+						replies[i], _ = o.submit(ctx, readyCommand{kind: "plan", availability: availability, class: class, surveyExplore: q.options.Strategy == TrapSurvey && (forceSurveyExplore || !trapSurveyTurn(step, q.options.Traps.Survey.Effective().ExplorationPercent))})
 					}
 				}
 				for i, reply := range replies {
@@ -1605,8 +1675,13 @@ func (q *ReadyQueue) deliver() {
 					break
 				}
 				if excluded {
-					availability.Overrides[w.Origin] = 0
-					q.owners[chosen.node].call(ctx, readyCommand{kind: "cool_origin", work: w})
+					kind := "cool_origin"
+					if q.options.Traps != nil && q.options.Traps.Expanded.Enabled {
+						kind = "cool_pattern"
+					} else {
+						availability.Overrides[w.Origin] = 0
+					}
+					q.owners[chosen.node].call(ctx, readyCommand{kind: kind, work: w})
 					continue
 				}
 			}
@@ -1619,6 +1694,18 @@ func (q *ReadyQueue) deliver() {
 				if !allowed {
 					availability.Overrides[w.Origin] = 0
 					q.owners[chosen.node].call(ctx, readyCommand{kind: "cool_origin", work: w})
+					continue
+				}
+			}
+			if survey := q.surveyAdmission.Load(); survey != nil {
+				allowed, err := survey.admit(ctx, w)
+				if err != nil {
+					q.failure.Store(&readyFailure{err: err})
+					break
+				}
+				if !allowed {
+					forceSurveyExplore = true
+					q.owners[chosen.node].call(ctx, readyCommand{kind: "cool_pattern", work: w})
 					continue
 				}
 			}

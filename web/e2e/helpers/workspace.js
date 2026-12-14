@@ -8,6 +8,7 @@ export const strategies = [
   "breadth_first",
   "depth_first",
   "adaptive",
+  "trap_survey",
 ];
 export const scopes = ["same_origin", "same_domain", "open_web"];
 export const sources = ["urls", "feeds", "both"];
@@ -17,6 +18,7 @@ export const strategyNames = [
   /^Breadth-first/,
   /^Depth-first/,
   /^Adaptive Prioritize/,
+  /^Trap survey/,
 ];
 export const scopeNames = [/^Same host$/, /^Same domain/, /^Open web$/];
 export const connectionNames = [/^Direct$/, /^HTTP \/ HTTPS$/, /^SOCKS5$/];

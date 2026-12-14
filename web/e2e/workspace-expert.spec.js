@@ -111,6 +111,14 @@ test("expert request budget rejects a pipeline without a frontier", async ({
   await editor.fill(JSON.stringify(pipeline, null, 2));
   await page.getByLabel("Fetch limit", { exact: true }).fill("1");
   await page.getByRole("button", { name: "Save draft", exact: true }).click();
+  if (pipeline.config.traps?.expanded?.enabled) {
+    await expect(page.getByRole("alert")).toContainText(
+      "expanded trap detection requires a native origin frontier",
+    );
+    pipeline.config.traps.expanded.enabled = false;
+    await editor.fill(JSON.stringify(pipeline, null, 2));
+    await page.getByRole("button", { name: "Save draft", exact: true }).click();
+  }
   await expect(page.getByRole("alert")).toContainText(
     "exactly one frontier_store",
   );

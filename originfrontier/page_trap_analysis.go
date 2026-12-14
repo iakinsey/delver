@@ -23,6 +23,9 @@ func (q *PagedQueue) ObserveTrapAnalysis(ctx context.Context, id string, analysi
 	if !settings.Enabled {
 		return false, nil
 	}
+	if err := q.observePatternAnalysis(ctx, id, analysis, settings); err != nil {
+		return false, err
+	}
 	uri := analysis.EffectiveURI
 	if uri == "" {
 		uri = analysis.URI

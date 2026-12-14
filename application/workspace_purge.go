@@ -809,7 +809,7 @@ func (w *Workspace) cancelProtectionAnalyses() {
 			if op.State != "running" && op.State != "accepted" {
 				continue
 			}
-			if op.Action == "text_prepare" || op.Action == "text_remove" || op.Action == "storage_audit" || op.Action == "history_convert" || op.Action == "repeated_analyze" {
+			if op.Action == "text_prepare" || op.Action == "text_remove" || op.Action == "storage_audit" || op.Action == "history_convert" || (op.Action == "repeated_analyze" || op.Action == "trap_analyze") {
 				if cancel := w.repeatedJobs[cid]; cancel != nil {
 					cancel()
 				}

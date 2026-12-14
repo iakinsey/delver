@@ -591,6 +591,9 @@ func (w *Workspace) HandleCrawls(ctx context.Context, action string, raw json.Ra
 	if action == "patch_fetch" {
 		return patchFetch(raw)
 	}
+	if action == "patch_traps" {
+		return patchTraps(raw)
+	}
 	if action == "patch_repeated_pages" {
 		return patchRepeatedPages(raw)
 	}
@@ -604,7 +607,7 @@ func (w *Workspace) HandleCrawls(ctx context.Context, action string, raw json.Ra
 		return previewDefinition(raw)
 	}
 	if action == "defaults" {
-		return publicValue(DefaultCrawlDefinition()), nil
+		return publicValue(defaultNewCrawlDefinition()), nil
 	}
 	if action == "list" {
 		w.mu.Lock()
@@ -700,11 +703,17 @@ func (w *Workspace) HandleCrawls(ctx context.Context, action string, raw json.Ra
 	if isMaintenance(action) || action == "maintenance_cancel" {
 		return w.handleMaintenance(ctx, r, slot, action, raw)
 	}
-	if strings.HasPrefix(action, "repeated_") {
+	if strings.HasPrefix(action, "repeated_") || action == "trap_analyze" || action == "trap_cancel" {
 		return w.handleRepeated(ctx, r, slot, action, raw)
 	}
 	if action == "trap_decisions" || action == "trap_restore" {
 		return w.handleTraps(ctx, r, slot, action, raw)
+	}
+	if action == "trap_override" {
+		return w.handleTrapOverride(ctx, r, slot, raw)
+	}
+	if action == "traps" || action == "trap" {
+		return w.handleReport(ctx, r, slot, action, raw)
 	}
 	if action == "records" {
 		return w.handleRecords(ctx, r, slot, raw)

@@ -13,16 +13,21 @@ import (
 type Strategy string
 
 const (
-	BreadthFirst Strategy = "breadth_first"
-	DepthFirst   Strategy = "depth_first"
-	HostDiverse  Strategy = "host_diverse"
-	Adaptive     Strategy = "adaptive"
+	BreadthFirst          Strategy = "breadth_first"
+	DepthFirst            Strategy = "depth_first"
+	HostDiverse           Strategy = "host_diverse"
+	Adaptive              Strategy = "adaptive"
+	TrapSurvey            Strategy = "trap_survey"
+	trapSurveyExplore     Strategy = "trap_survey_explore"
+	trapSurveyInvestigate Strategy = "trap_survey_investigate"
 )
 
 const priorityClassCount = 3
 
 type Work struct {
-	Retry                                  bool `json:",omitempty"`
+	SurveyFamily                           string `json:",omitempty"`
+	SurveyPriority                         int    `json:",omitempty"`
+	Retry                                  bool   `json:",omitempty"`
 	ID                                     uint64
 	URL, Origin, Site, Source, Scope       string
 	Depth, Hops                            int
@@ -162,26 +167,34 @@ func (h *originHeap) Pop() interface{} {
 }
 
 type Core struct {
-	classes       *[priorityClassCount]*Core
-	seen          map[string]map[uint64]struct{}
-	history       *BoundedHistory
-	known         int
-	adaptiveTurn  uint64
-	rewardSites   []string
-	rewardTurn    int
-	origins       map[string]*origin
-	entries       map[uint64]*workItem
-	urls          map[string]uint64
-	ready         [3]originHeap
-	sites         map[string][]*origin
-	siteOrder     []string
-	siteOffsets   map[string]int
-	siteTurn      int
-	originTurn    map[string]int
-	scores        map[string]float64
-	contentHashes map[string][]string
-	contentTurn   map[string]int
-	originChecks  int
+	families          map[string]*Core
+	familyOrder       []string
+	familyPositions   map[string]int
+	familyOrigins     map[string]map[string]int
+	familyTurn        int
+	survey            *[4]*Core
+	surveyTurn        uint64
+	surveyExploration int
+	classes           *[priorityClassCount]*Core
+	seen              map[string]map[uint64]struct{}
+	history           *BoundedHistory
+	known             int
+	adaptiveTurn      uint64
+	rewardSites       []string
+	rewardTurn        int
+	origins           map[string]*origin
+	entries           map[uint64]*workItem
+	urls              map[string]uint64
+	ready             [3]originHeap
+	sites             map[string][]*origin
+	siteOrder         []string
+	siteOffsets       map[string]int
+	siteTurn          int
+	originTurn        map[string]int
+	scores            map[string]float64
+	contentHashes     map[string][]string
+	contentTurn       map[string]int
+	originChecks      int
 }
 
 func NewCore() *Core {
@@ -208,6 +221,12 @@ func (c *Core) refresh(o *origin) {
 func (c *Core) Add(w Work) (bool, error) {
 	if c.classes != nil {
 		return c.addClass(w)
+	}
+	if c.survey != nil {
+		return c.addSurvey(w)
+	}
+	if c.families != nil {
+		return c.addSurveyFamily(w)
 	}
 	if w.ID == 0 || w.URL == "" || w.Origin == "" || w.Site == "" || w.Depth < 0 || w.Hops < 0 {
 		return false, errors.New("invalid work")
@@ -267,6 +286,21 @@ func (c *Core) remove(id uint64, temporary bool) (Work, bool) {
 			delete(c.urls, work.URL)
 		}
 		return work, ok
+	}
+	if c.survey != nil {
+		e := c.entries[id]
+		if e == nil {
+			return Work{}, false
+		}
+		w, ok := c.survey[surveyClass(e.work)].remove(id, temporary)
+		if ok {
+			delete(c.entries, id)
+			delete(c.urls, w.URL)
+		}
+		return w, ok
+	}
+	if c.families != nil {
+		return c.removeSurveyFamily(id, temporary)
 	}
 	e := c.entries[id]
 	if e == nil {
@@ -371,6 +405,15 @@ func (c *Core) Advance(strategy Strategy, w Work) {
 		c.classes[workClass(w)].Advance(strategy, w)
 		return
 	}
+	if c.survey != nil {
+		c.survey[surveyClass(w)].Advance(HostDiverse, w)
+		c.surveyTurn++
+		return
+	}
+	if c.families != nil {
+		c.advanceSurveyFamily(w)
+		return
+	}
 	if strategy == HostDiverse || strategy == Adaptive && c.adaptiveTurn%5 == 4 {
 		if i, ok := c.siteOffsets[w.Site]; ok {
 			c.siteTurn = i + 1
@@ -386,6 +429,12 @@ func (c *Core) Advance(strategy Strategy, w Work) {
 func (c *Core) window(strategy Strategy, limit int, credits map[string]int, commitTurns bool, defaultCredit ...int) ([]Work, error) {
 	if c.classes != nil {
 		return nil, errors.New("priority indexed core requires explicit class selection")
+	}
+	if c.survey != nil {
+		return c.surveyWindow(strategy, limit, credits, commitTurns, defaultCredit...)
+	}
+	if c.families != nil {
+		return c.surveyFamilyWindow(limit, credits, defaultCredit...)
 	}
 	if limit < 1 || limit > 128 {
 		return nil, errors.New("window must be 1–128")

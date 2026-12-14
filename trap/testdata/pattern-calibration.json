@@ -1,0 +1,285 @@
+{
+  "version": 1,
+  "networks": [
+    {
+      "id": "calibration-trap-01",
+      "kind": "pagination",
+      "eligible": true,
+      "seed": 100,
+      "fanout": 4
+    },
+    {
+      "id": "calibration-trap-02",
+      "kind": "calendar",
+      "eligible": true,
+      "seed": 137,
+      "fanout": 5
+    },
+    {
+      "id": "calibration-trap-03",
+      "kind": "facets",
+      "eligible": true,
+      "seed": 174,
+      "fanout": 6
+    },
+    {
+      "id": "calibration-trap-04",
+      "kind": "session",
+      "eligible": true,
+      "seed": 211,
+      "fanout": 7
+    },
+    {
+      "id": "calibration-trap-05",
+      "kind": "recursive",
+      "eligible": true,
+      "seed": 248,
+      "fanout": 8
+    },
+    {
+      "id": "calibration-trap-06",
+      "kind": "pagination",
+      "eligible": true,
+      "seed": 285,
+      "fanout": 9
+    },
+    {
+      "id": "calibration-trap-07",
+      "kind": "calendar",
+      "eligible": true,
+      "seed": 322,
+      "fanout": 10
+    },
+    {
+      "id": "calibration-trap-08",
+      "kind": "facets",
+      "eligible": true,
+      "seed": 359,
+      "fanout": 11
+    },
+    {
+      "id": "calibration-trap-09",
+      "kind": "session",
+      "eligible": true,
+      "seed": 396,
+      "fanout": 12
+    },
+    {
+      "id": "calibration-trap-10",
+      "kind": "recursive",
+      "eligible": true,
+      "seed": 433,
+      "fanout": 4
+    },
+    {
+      "id": "calibration-trap-11",
+      "kind": "pagination",
+      "eligible": true,
+      "seed": 470,
+      "fanout": 5
+    },
+    {
+      "id": "calibration-trap-12",
+      "kind": "calendar",
+      "eligible": true,
+      "seed": 507,
+      "fanout": 6
+    },
+    {
+      "id": "calibration-trap-13",
+      "kind": "facets",
+      "eligible": true,
+      "seed": 544,
+      "fanout": 7
+    },
+    {
+      "id": "calibration-trap-14",
+      "kind": "session",
+      "eligible": true,
+      "seed": 581,
+      "fanout": 8
+    },
+    {
+      "id": "calibration-trap-15",
+      "kind": "recursive",
+      "eligible": true,
+      "seed": 618,
+      "fanout": 9
+    },
+    {
+      "id": "calibration-trap-16",
+      "kind": "pagination",
+      "eligible": true,
+      "seed": 655,
+      "fanout": 10
+    },
+    {
+      "id": "calibration-trap-17",
+      "kind": "calendar",
+      "eligible": true,
+      "seed": 692,
+      "fanout": 11
+    },
+    {
+      "id": "calibration-trap-18",
+      "kind": "facets",
+      "eligible": true,
+      "seed": 729,
+      "fanout": 12
+    },
+    {
+      "id": "calibration-trap-19",
+      "kind": "session",
+      "eligible": true,
+      "seed": 766,
+      "fanout": 4
+    },
+    {
+      "id": "calibration-trap-20",
+      "kind": "recursive",
+      "eligible": true,
+      "seed": 803,
+      "fanout": 5
+    },
+    {
+      "id": "calibration-control-01",
+      "kind": "independent",
+      "eligible": false,
+      "seed": 1100,
+      "fanout": 4
+    },
+    {
+      "id": "calibration-control-02",
+      "kind": "mirror",
+      "eligible": false,
+      "seed": 1143,
+      "fanout": 5
+    },
+    {
+      "id": "calibration-control-03",
+      "kind": "terminal",
+      "eligible": false,
+      "seed": 1186,
+      "fanout": 6
+    },
+    {
+      "id": "calibration-control-04",
+      "kind": "revisit",
+      "eligible": false,
+      "seed": 1229,
+      "fanout": 7
+    },
+    {
+      "id": "calibration-control-05",
+      "kind": "missing",
+      "eligible": false,
+      "seed": 1272,
+      "fanout": 8
+    },
+    {
+      "id": "calibration-control-06",
+      "kind": "independent",
+      "eligible": false,
+      "seed": 1315,
+      "fanout": 9
+    },
+    {
+      "id": "calibration-control-07",
+      "kind": "mirror",
+      "eligible": false,
+      "seed": 1358,
+      "fanout": 10
+    },
+    {
+      "id": "calibration-control-08",
+      "kind": "terminal",
+      "eligible": false,
+      "seed": 1401,
+      "fanout": 11
+    },
+    {
+      "id": "calibration-control-09",
+      "kind": "revisit",
+      "eligible": false,
+      "seed": 1444,
+      "fanout": 12
+    },
+    {
+      "id": "calibration-control-10",
+      "kind": "missing",
+      "eligible": false,
+      "seed": 1487,
+      "fanout": 4
+    },
+    {
+      "id": "calibration-control-11",
+      "kind": "independent",
+      "eligible": false,
+      "seed": 1530,
+      "fanout": 5
+    },
+    {
+      "id": "calibration-control-12",
+      "kind": "mirror",
+      "eligible": false,
+      "seed": 1573,
+      "fanout": 6
+    },
+    {
+      "id": "calibration-control-13",
+      "kind": "terminal",
+      "eligible": false,
+      "seed": 1616,
+      "fanout": 7
+    },
+    {
+      "id": "calibration-control-14",
+      "kind": "revisit",
+      "eligible": false,
+      "seed": 1659,
+      "fanout": 8
+    },
+    {
+      "id": "calibration-control-15",
+      "kind": "missing",
+      "eligible": false,
+      "seed": 1702,
+      "fanout": 9
+    },
+    {
+      "id": "calibration-control-16",
+      "kind": "independent",
+      "eligible": false,
+      "seed": 1745,
+      "fanout": 10
+    },
+    {
+      "id": "calibration-control-17",
+      "kind": "mirror",
+      "eligible": false,
+      "seed": 1788,
+      "fanout": 11
+    },
+    {
+      "id": "calibration-control-18",
+      "kind": "terminal",
+      "eligible": false,
+      "seed": 1831,
+      "fanout": 12
+    },
+    {
+      "id": "calibration-control-19",
+      "kind": "revisit",
+      "eligible": false,
+      "seed": 1874,
+      "fanout": 4
+    },
+    {
+      "id": "calibration-control-20",
+      "kind": "missing",
+      "eligible": false,
+      "seed": 1917,
+      "fanout": 5
+    }
+  ]
+}

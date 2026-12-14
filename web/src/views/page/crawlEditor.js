@@ -4,6 +4,8 @@ import { MaintenanceControls } from "./maintenanceControls";
 import { RepeatedSettings, ExpertRepeatedSettings } from "./repeatedSettings";
 import { RepeatedFamilies } from "./repeatedFamilies";
 import { TrapSettings } from "./trapSettings";
+import { ExpertTrapSettings } from "./expertTrapSettings";
+import { TrapConfiguration } from "./trapConfiguration";
 import {
   FetchSettings,
   ExpertFetchSettings,
@@ -147,6 +149,7 @@ export function CrawlEditor({
         <Field label="Name">
           <input
             required
+            disabled={locked}
             value={d.name}
             onChange={(e) => set({ name: e.target.value })}
           />
@@ -157,7 +160,7 @@ export function CrawlEditor({
               <textarea
                 rows={25}
                 value={editor.pipeline}
-                disabled={fetchApplying}
+                disabled={locked}
                 spellCheck={false}
                 onChange={(e) =>
                   setEditor((old) => ({ ...old, pipeline: e.target.value }))
@@ -165,7 +168,7 @@ export function CrawlEditor({
               />
             </Field>
             <ExpertFetchSettings
-              disabled={fetchApplying}
+              disabled={locked}
               pipeline={editor.pipeline}
               onBusy={setFetchApplying}
               onApply={(pipeline) => setEditor((old) => ({ ...old, pipeline }))}
@@ -173,15 +176,22 @@ export function CrawlEditor({
             />
             <ExpertRepeatedSettings
               pipeline={editor.pipeline}
-              onApply={(pipeline) => setEditor({ ...editor, pipeline })}
+              onApply={(pipeline) => setEditor((old) => ({ ...old, pipeline }))}
               onError={onError}
               onBusy={setFetchApplying}
-              disabled={busy}
+              disabled={locked}
+            />
+            <ExpertTrapSettings
+              pipeline={editor.pipeline}
+              onApply={(pipeline) => setEditor((old) => ({ ...old, pipeline }))}
+              onError={onError}
+              onBusy={setFetchApplying}
+              disabled={locked}
             />
             <ExpertStorage
               onBusy={setFetchApplying}
               pipeline={editor.pipeline}
-              disabled={locked || fetchApplying}
+              disabled={locked}
               onApply={(pipeline) => setEditor((old) => ({ ...old, pipeline }))}
               onError={onError}
             />
@@ -189,7 +199,7 @@ export function CrawlEditor({
               <MaintenanceControls record={editor.record} onError={onError} />
             )}
             <ExpertQueueCacheSettings
-              disabled={fetchApplying}
+              disabled={locked}
               pipeline={editor.pipeline}
               onBusy={setFetchApplying}
               onApply={(pipeline) => setEditor((old) => ({ ...old, pipeline }))}
@@ -243,7 +253,11 @@ export function CrawlEditor({
             </p>
           </>
         ) : (
-          <>
+          <fieldset
+            aria-label="Guided configuration"
+            disabled={locked}
+            style={{ display: "contents" }}
+          >
             <h3>Sources</h3>
             <Field label="Seed URLs">
               <textarea
@@ -421,8 +435,10 @@ export function CrawlEditor({
             />
             <TrapSettings
               value={d.traps}
+              survey={d.strategy === "trap_survey"}
               onChange={(traps) => set({ traps })}
             />
+            {editor.record && <TrapConfiguration record={editor.record} />}
             <h3>Traversal strategy</h3>
             <fieldset className="crawl-choices">
               <legend className="sr-only">Traversal strategy</legend>
@@ -431,6 +447,11 @@ export function CrawlEditor({
                 ["breadth_first", "Breadth-first", ""],
                 ["depth_first", "Depth-first", ""],
                 ["adaptive", "Adaptive", "Prioritize unique HTML yield."],
+                [
+                  "trap_survey",
+                  "Trap survey",
+                  "Map suspected traps with bounded probes.",
+                ],
               ].map(([value, title, text]) => (
                 <Choice
                   key={value}
@@ -811,7 +832,9 @@ export function CrawlEditor({
                 <p>Saves the draft and switches to pipeline JSON.</p>
                 <button
                   type="button"
+                  disabled={locked}
                   onClick={async () => {
+                    setFetchApplying(true);
                     try {
                       const saved = await crawlAPI("draft", {
                         crawl_id: editor.record.id,
@@ -830,6 +853,8 @@ export function CrawlEditor({
                       }));
                     } catch (e) {
                       onError(e.message);
+                    } finally {
+                      setFetchApplying(false);
                     }
                   }}
                 >
@@ -837,7 +862,7 @@ export function CrawlEditor({
                 </button>
               </details>
             )}
-          </>
+          </fieldset>
         )}
       </section>
       <aside className="crawl-review crawl-panel">

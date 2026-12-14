@@ -1,5 +1,4 @@
 import CleanupStatus from "./cleanupStatus";
-import { TrapExclusions } from "./trapExclusions";
 import { ProtectionSettings } from "./protectionSettings";
 import CrawlNavigation from "./crawlNavigation";
 import { RunHistory } from "./runViews";
@@ -890,7 +889,6 @@ export default function Workspace({ defaults }) {
               ))}
             </details>
           </section>
-          <TrapExclusions crawlId={selected} onError={setError} />
           <RunHistory
             runs={detail.runs}
             onView={(id) =>

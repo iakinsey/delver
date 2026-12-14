@@ -93,6 +93,20 @@ func (c *Core) PeekClass(strategy Strategy, limit int, credits map[string]int, c
 	return rows, err
 }
 func (c *Core) originPending(name string) int {
+	if c.families != nil {
+		n := 0
+		for family := range c.familyOrigins[name] {
+			n += c.families[family].originPending(name)
+		}
+		return n
+	}
+	if c.survey != nil {
+		n := 0
+		for _, part := range c.survey {
+			n += part.originPending(name)
+		}
+		return n
+	}
 	if c.classes != nil {
 		var n int
 		for _, part := range c.classes {
@@ -106,6 +120,12 @@ func (c *Core) originPending(name string) int {
 	return 0
 }
 func (c *Core) originIDs(name string) []uint64 {
+	if c.families != nil {
+		return c.surveyFamilyOriginIDs(name)
+	}
+	if c.survey != nil {
+		return c.surveyOriginIDs(name)
+	}
 	if c.classes != nil {
 		var ids []uint64
 		for _, part := range c.classes {

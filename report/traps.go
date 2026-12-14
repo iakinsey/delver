@@ -16,11 +16,15 @@ import (
 type TrapUpdate struct {
 	Site     string         `json:"site"`
 	Decision *trap.Decision `json:"decision,omitempty"`
+	Finding  *trap.Finding  `json:"finding,omitempty"`
 }
 
 func (s *Store) ensureTrapDecisions() error {
 	_, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS trap_decisions(site TEXT PRIMARY KEY,payload BLOB NOT NULL)`)
-	return err
+	if err != nil {
+		return err
+	}
+	return s.ensureTrapFindings()
 }
 
 func filterTrapUpdates(policy *protection.Policy, updates []TrapUpdate) ([]TrapUpdate, []string, error) {
@@ -30,6 +34,17 @@ func filterTrapUpdates(policy *protection.Policy, updates []TrapUpdate) ([]TrapU
 	out := make([]TrapUpdate, 0, len(updates))
 	var refs []string
 	for _, update := range updates {
+		if update.Finding != nil {
+			clean, locations, err := prepareFindingUpdate(policy, update)
+			if err != nil {
+				return nil, nil, err
+			}
+			if clean != nil {
+				out = append(out, *clean)
+				refs = append(refs, locations...)
+			}
+			continue
+		}
 		if update.Site == "" || len(update.Site) > 253 || site.Key(site.HTTPURL(update.Site)) != update.Site {
 			return nil, nil, errors.New("canonical trap report site required")
 		}
@@ -102,16 +117,33 @@ func filterTrapUpdates(policy *protection.Policy, updates []TrapUpdate) ([]TrapU
 func applyTrapUpdatesTx(ctx context.Context, tx *sql.Tx, updates []TrapUpdate) error {
 	changed := false
 	for _, update := range updates {
+		if update.Finding != nil {
+			if err := applyFindingTx(ctx, tx, *update.Finding); err != nil {
+				return err
+			}
+			changed = true
+			continue
+		}
 		var result sql.Result
 		var err error
 		if update.Decision == nil {
 			result, err = tx.ExecContext(ctx, `DELETE FROM trap_decisions WHERE site=?`, update.Site)
+			if err == nil {
+				id := trap.FindingID(site.HTTPURL(update.Site), "*")
+				_, err = tx.ExecContext(ctx, `DELETE FROM trap_finding_signals WHERE finding_id=?`, id)
+				if err == nil {
+					_, err = tx.ExecContext(ctx, `DELETE FROM trap_findings WHERE id=?`, id)
+				}
+			}
 		} else {
 			raw, e := json.Marshal(update.Decision)
 			if e != nil {
 				return e
 			}
 			result, err = tx.ExecContext(ctx, `INSERT INTO trap_decisions(site,payload) VALUES(?,?) ON CONFLICT(site) DO UPDATE SET payload=excluded.payload WHERE trap_decisions.payload<>excluded.payload`, update.Site, raw)
+			if err == nil {
+				err = applyFindingTx(ctx, tx, LegacyTrapFinding(*update.Decision))
+			}
 		}
 		if err != nil {
 			return err
@@ -184,6 +216,14 @@ func SanitizeTrapUpdates(updates []TrapUpdate, match func(string) bool) ([]TrapU
 	out := make([]TrapUpdate, 0, len(updates))
 	changed := false
 	for _, u := range updates {
+		if u.Finding != nil {
+			if findingMatches(*u.Finding, match) {
+				changed = true
+				continue
+			}
+			out = append(out, u)
+			continue
+		}
 		if match(site.HTTPURL(u.Site)) {
 			changed = true
 			continue
@@ -221,6 +261,9 @@ func SanitizeTrapUpdates(updates []TrapUpdate, match func(string) bool) ([]TrapU
 }
 
 func (s *Store) purgeTrapDecisions(ctx context.Context, match func(string) bool) error {
+	if err := s.purgeTrapFindings(ctx, match, true); err != nil {
+		return err
+	}
 	after := ""
 	for {
 		rows, err := s.db.QueryContext(ctx, `SELECT site FROM trap_decisions WHERE site>? ORDER BY site LIMIT 128`, after)
@@ -283,6 +326,9 @@ func (s *Store) purgeTrapDecisions(ctx context.Context, match func(string) bool)
 }
 
 func (s *Store) verifyTrapDecisions(ctx context.Context, match func(string) bool) error {
+	if err := s.purgeTrapFindings(ctx, match, false); err != nil {
+		return err
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT site,payload FROM trap_decisions`)
 	if err != nil {
 		return err

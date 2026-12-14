@@ -53,11 +53,15 @@ func PrepareCompactDetectorRemovalPassWithWriteMatch(ctx context.Context, reader
 	}
 	// Leave room for the paired host-routing deletion and one revision update
 	// in the same durable transaction (and the caller's operation cursor).
-	rows, err := reader.Scan(ctx, []byte(prefix), cursor.After, 63)
+	limit := 63
+	if prefix == "trap/pattern/" {
+		limit = 40
+	}
+	rows, err := reader.Scan(ctx, []byte(prefix), cursor.After, limit)
 	if err != nil {
 		return CompactDetectorRemovalPass{}, err
 	}
-	if len(rows) > 63 {
+	if len(rows) > limit {
 		return CompactDetectorRemovalPass{}, errors.New("unbounded detector cleanup reader")
 	}
 	out := CompactDetectorRemovalPass{Cursor: CompactDetectorCursor{Prefix: cursor.Prefix, After: bytes.Clone(cursor.After)}, Scanned: len(rows)}
@@ -90,11 +94,17 @@ func PrepareCompactDetectorRemovalPassWithWriteMatch(ctx context.Context, reader
 			if err != nil {
 				return CompactDetectorRemovalPass{}, err
 			}
-		} else if strings.HasPrefix(prefix, "repeated/") || strings.HasPrefix(prefix, "native/") {
+		} else if strings.HasPrefix(prefix, "repeated/") || strings.HasPrefix(prefix, "native/") || strings.HasPrefix(prefix, "trap/pattern") {
 			clean = nil
 		}
 
 		changes[string(row.Key)] = Mutation{Record: Record{Key: bytes.Clone(row.Key), Value: bytes.Clone(clean)}, Delete: clean == nil}
+		if prefix == "trap/pattern/" {
+			key := []byte("trap/pattern-hold/" + strings.TrimPrefix(string(row.Key), prefix))
+			changes[string(key)] = Mutation{Record: Record{Key: key}, Delete: true}
+			key = []byte("trap/survey-hold/" + strings.TrimPrefix(string(row.Key), prefix))
+			changes[string(key)] = Mutation{Record: Record{Key: key}, Delete: true}
+		}
 		if prefix == "repeated/site/" {
 			key := []byte("native/repeated-host-routing/" + strings.TrimPrefix(string(row.Key), prefix))
 			changes[string(key)] = Mutation{Record: Record{Key: key}, Delete: true}
@@ -113,7 +123,7 @@ func PrepareCompactDetectorRemovalPassWithWriteMatch(ctx context.Context, reader
 		}
 	}
 	sort.Slice(out.Mutations, func(i, j int) bool { return bytes.Compare(out.Mutations[i].Key, out.Mutations[j].Key) < 0 })
-	if len(rows) < 63 {
+	if len(rows) < limit {
 		out.Cursor.Prefix++
 		out.Cursor.After = nil
 		out.Complete = out.Cursor.Prefix == len(ordinaryDetectorPrefixes)

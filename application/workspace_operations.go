@@ -104,7 +104,7 @@ func (w *Workspace) acceptWorkflow(r *CrawlRecord, slot *crawlSlot, action strin
 	go func() {
 		defer w.background.Done()
 		var cleanupError error
-		if action != "repeated_analyze" && action != "repeated_override" && !isMaintenance(action) {
+		if action != "repeated_analyze" && action != "repeated_override" && action != "trap_override" && action != "trap_analyze" && !isMaintenance(action) {
 			var release func()
 			release, cleanupError = w.holdProtectionCleanup(w.ctx)
 			if release != nil {
@@ -190,9 +190,11 @@ func (w *Workspace) executeWorkflow(r *CrawlRecord, slot *crawlSlot, action stri
 		return w.executeStorageAudit(r, slot, op)
 	case "storage_reclaim":
 		return w.executeStorageReclaim(r, slot, op)
+	case "trap_override":
+		return w.executeTrapOverride(w.ctx, r, slot, op)
 	case "repeated_override":
 		return w.executeRepeatedOverride(w.ctx, r, slot, op)
-	case "repeated_analyze":
+	case "repeated_analyze", "trap_analyze":
 		return w.executeRepeatedAnalysis(w.ctx, r, slot, op)
 	case "start_run", "activate", "continue_run":
 		_, err := w.applyRun(r, slot, action, revision)

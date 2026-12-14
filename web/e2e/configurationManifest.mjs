@@ -21,6 +21,7 @@ for (const mode of ["fixed", "adaptive"])
     "breadth_first",
     "depth_first",
     "adaptive",
+    "trap_survey",
   ])
     cases.push({
       ...base,

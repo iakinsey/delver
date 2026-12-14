@@ -38,6 +38,9 @@ type nativeRestoreOwner interface {
 }
 
 func (w *Workspace) executeNativeOriginRestore(ctx context.Context, r *CrawlRecord, slot *crawlSlot, op *Operation, req maintenanceRequest, run CrawlRun) error {
+	if run.Definition.Strategy == "trap_survey" || run.Definition.Traps != nil && run.Definition.Traps.Enabled && run.Definition.Traps.Expanded.Enabled {
+		return fmt.Errorf("disable expanded detection and select a legacy traversal before restoring the legacy backend")
+	}
 	release, err := w.holdProtectionCleanup(ctx)
 	if err != nil {
 		return err

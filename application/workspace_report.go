@@ -124,6 +124,29 @@ func (w *Workspace) handleReport(ctx context.Context, r *CrawlRecord, slot *craw
 		return nil, e
 	}
 
+	if action == "traps" || action == "trap" {
+		done, err := store.BackfillTrapFindings(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if action == "trap" {
+			var input struct {
+				ID string `json:"finding_id"`
+			}
+			if err := json.Unmarshal(raw, &input); err != nil {
+				return nil, err
+			}
+			return store.ReadTrapFinding(ctx, input.ID)
+		}
+		var input report.TrapQuery
+		if err := json.Unmarshal(raw, &input); err != nil {
+			return nil, err
+		}
+		page, err := store.ReadTrapFindings(ctx, input)
+		page.Indexing = !done
+		return page, err
+	}
+
 	if action == "records_page" || action == "host_report" {
 		var request struct {
 			report.RecordQuery

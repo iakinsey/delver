@@ -206,7 +206,22 @@ func sketch(words []string) trap.HashVector {
 
 // TextSimilarity is a bottom-k union estimator; short documents retain all
 // shingles and consequently use exact Jaccard similarity.
-func TextSimilarity(a, b []uint64) float64        { return similarity(a, b, 128) }
+func TextSimilarity(a, b []uint64) float64 { return similarity(a, b, 128) }
+
+// TextFingerprint reuses the existing bounded text sketch without requiring
+// external destinations or a structural observation. These are independent
+// coverage requirements of cross-site families, not of content equivalence.
+func TextFingerprint(text string, maxKiB int) (trap.HashVector, string) {
+	if maxKiB < 1 || len(text) > maxKiB*1024 {
+		return nil, "text_limit"
+	}
+	text = strings.ToLower(norm.NFKC.String(text))
+	words := strings.FieldsFunc(text, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
+	if len(words) < 5 {
+		return nil, "insufficient_text"
+	}
+	return sketch(words), ""
+}
 func DestinationSimilarity(a, b []uint64) float64 { return similarity(a, b, 0) }
 func similarity(a, b []uint64, limit int) float64 {
 	i, j, n, shared := 0, 0, 0, 0

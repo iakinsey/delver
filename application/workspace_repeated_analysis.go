@@ -22,6 +22,8 @@ import (
 )
 
 type RepeatedAnalysisProgress struct {
+	Detector         string `json:"detector,omitempty"`
+	SettingsHash     string `json:"settings_hash,omitempty"`
 	ProfileVersion   int    `json:"profile_version"`
 	ReadComplete     bool   `json:"read_complete"`
 	RoutingTarget    int64  `json:"routing_target"`
@@ -122,7 +124,7 @@ func (w *Workspace) executeRepeatedAnalysis(parent context.Context, r *CrawlReco
 				}
 			}
 		}
-		if previous == nil || previous.Analysis == nil {
+		if previous == nil || previous.Analysis == nil || previous.Action != op.Action {
 			w.mu.Unlock()
 			return fmt.Errorf("analysis checkpoint unavailable")
 		}
@@ -134,6 +136,13 @@ func (w *Workspace) executeRepeatedAnalysis(parent context.Context, r *CrawlReco
 	}
 	if progress.RunID == "" && len(r.Runs) > 0 {
 		progress.RunID = r.Runs[len(r.Runs)-1].ID
+	}
+	if op.Action == "trap_analyze" {
+		if progress.Detector != "" && progress.Detector != "traps-v1" {
+			w.mu.Unlock()
+			return fmt.Errorf("incompatible trap analysis checkpoint")
+		}
+		progress.Detector = "traps-v1"
 	}
 	initial := progress
 	op.Analysis = &initial
@@ -156,6 +165,14 @@ func (w *Workspace) executeRepeatedAnalysis(parent context.Context, r *CrawlReco
 		slot.mu.Lock()
 		process := func(store *frontier.Store, ledger *report.Store, run CrawlRun, native nativeStoredRepeatedAnalyzer) error {
 			progress.RunID = run.ID
+			if op.Action == "trap_analyze" {
+				raw, _ := json.Marshal(run.Definition.Traps)
+				digest := fmt.Sprintf("%x", sha256.Sum256(raw))
+				if progress.SettingsHash != "" && progress.SettingsHash != digest {
+					return fmt.Errorf("trap analysis settings changed; start a new analysis")
+				}
+				progress.SettingsHash = digest
+			}
 			if w.protection.HasUnfinished() {
 				return fmt.Errorf("analysis interrupted by protection cleanup; resume after cleanup")
 			}
@@ -233,6 +250,11 @@ func (w *Workspace) executeRepeatedAnalysis(parent context.Context, r *CrawlReco
 						continue
 					}
 					if !c.Success {
+						progress.Offset += size
+						continue
+					}
+					if op.Action == "trap_analyze" && c.Timestamp <= 0 {
+						progress.Unavailable++
 						progress.Offset += size
 						continue
 					}
@@ -336,13 +358,24 @@ func (w *Workspace) executeRepeatedAnalysis(parent context.Context, r *CrawlReco
 			return nil
 		}
 		handled, err := w.withOriginFrontier(ctx, r, slot, progress.RunID, func(resource interface{}, run CrawlRun) error {
-			native, ok := resource.(nativeStoredRepeatedAnalyzer)
-			if !ok {
+			var native nativeStoredRepeatedAnalyzer
+			if op.Action == "trap_analyze" {
+				owner, ok := resource.(nativeStoredTrapAnalyzer)
+				if !ok {
+					return fmt.Errorf("frontier does not declare stored trap analysis support")
+				}
+				native = storedTrapAdapter{owner}
+			} else {
+				native, _ = resource.(nativeStoredRepeatedAnalyzer)
+			}
+			if native == nil {
 				return fmt.Errorf("native frontier does not declare stored-analysis support")
 			}
 			return process(nil, nil, run, native)
 		})
-		if !handled {
+		if !handled && op.Action == "trap_analyze" {
+			err = fmt.Errorf("frontier does not declare stored trap analysis support")
+		} else if !handled {
 			err = w.withRepeatedStore(ctx, r, slot, progress.RunID, func(store *frontier.Store, ledger *report.Store, run CrawlRun) error {
 				return process(store, ledger, run, nil)
 			})
@@ -374,4 +407,19 @@ func (w *Workspace) executeRepeatedAnalysis(parent context.Context, r *CrawlReco
 		}
 	}
 	return nil
+}
+
+// The reader, operation checkpoints and cancellation path are shared. A stored
+// trap pass cannot publish discoveries or initiate fetches.
+type nativeStoredTrapAnalyzer interface {
+	AnalyzeStoredTraps(context.Context, string, message.CompositeAnalysis, []string) error
+	MaintainStoredTraps(context.Context) (bool, error)
+}
+type storedTrapAdapter struct{ nativeStoredTrapAnalyzer }
+
+func (a storedTrapAdapter) AnalyzeStoredRepeated(ctx context.Context, id string, c message.CompositeAnalysis, links []string) error {
+	return a.AnalyzeStoredTraps(ctx, id, c, links)
+}
+func (a storedTrapAdapter) MaintainStoredRepeated(ctx context.Context) (bool, error) {
+	return a.MaintainStoredTraps(ctx)
 }

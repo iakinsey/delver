@@ -1,0 +1,285 @@
+{
+  "version": 1,
+  "networks": [
+    {
+      "id": "evaluation-trap-01",
+      "kind": "pagination",
+      "eligible": true,
+      "seed": 10000,
+      "fanout": 4
+    },
+    {
+      "id": "evaluation-trap-02",
+      "kind": "calendar",
+      "eligible": true,
+      "seed": 10037,
+      "fanout": 5
+    },
+    {
+      "id": "evaluation-trap-03",
+      "kind": "facets",
+      "eligible": true,
+      "seed": 10074,
+      "fanout": 6
+    },
+    {
+      "id": "evaluation-trap-04",
+      "kind": "session",
+      "eligible": true,
+      "seed": 10111,
+      "fanout": 7
+    },
+    {
+      "id": "evaluation-trap-05",
+      "kind": "recursive",
+      "eligible": true,
+      "seed": 10148,
+      "fanout": 8
+    },
+    {
+      "id": "evaluation-trap-06",
+      "kind": "pagination",
+      "eligible": true,
+      "seed": 10185,
+      "fanout": 9
+    },
+    {
+      "id": "evaluation-trap-07",
+      "kind": "calendar",
+      "eligible": true,
+      "seed": 10222,
+      "fanout": 10
+    },
+    {
+      "id": "evaluation-trap-08",
+      "kind": "facets",
+      "eligible": true,
+      "seed": 10259,
+      "fanout": 11
+    },
+    {
+      "id": "evaluation-trap-09",
+      "kind": "session",
+      "eligible": true,
+      "seed": 10296,
+      "fanout": 12
+    },
+    {
+      "id": "evaluation-trap-10",
+      "kind": "recursive",
+      "eligible": true,
+      "seed": 10333,
+      "fanout": 4
+    },
+    {
+      "id": "evaluation-trap-11",
+      "kind": "pagination",
+      "eligible": true,
+      "seed": 10370,
+      "fanout": 5
+    },
+    {
+      "id": "evaluation-trap-12",
+      "kind": "calendar",
+      "eligible": true,
+      "seed": 10407,
+      "fanout": 6
+    },
+    {
+      "id": "evaluation-trap-13",
+      "kind": "facets",
+      "eligible": true,
+      "seed": 10444,
+      "fanout": 7
+    },
+    {
+      "id": "evaluation-trap-14",
+      "kind": "session",
+      "eligible": true,
+      "seed": 10481,
+      "fanout": 8
+    },
+    {
+      "id": "evaluation-trap-15",
+      "kind": "recursive",
+      "eligible": true,
+      "seed": 10518,
+      "fanout": 9
+    },
+    {
+      "id": "evaluation-trap-16",
+      "kind": "pagination",
+      "eligible": true,
+      "seed": 10555,
+      "fanout": 10
+    },
+    {
+      "id": "evaluation-trap-17",
+      "kind": "calendar",
+      "eligible": true,
+      "seed": 10592,
+      "fanout": 11
+    },
+    {
+      "id": "evaluation-trap-18",
+      "kind": "facets",
+      "eligible": true,
+      "seed": 10629,
+      "fanout": 12
+    },
+    {
+      "id": "evaluation-trap-19",
+      "kind": "session",
+      "eligible": true,
+      "seed": 10666,
+      "fanout": 4
+    },
+    {
+      "id": "evaluation-trap-20",
+      "kind": "recursive",
+      "eligible": true,
+      "seed": 10703,
+      "fanout": 5
+    },
+    {
+      "id": "evaluation-control-01",
+      "kind": "independent",
+      "eligible": false,
+      "seed": 11000,
+      "fanout": 4
+    },
+    {
+      "id": "evaluation-control-02",
+      "kind": "mirror",
+      "eligible": false,
+      "seed": 11043,
+      "fanout": 5
+    },
+    {
+      "id": "evaluation-control-03",
+      "kind": "terminal",
+      "eligible": false,
+      "seed": 11086,
+      "fanout": 6
+    },
+    {
+      "id": "evaluation-control-04",
+      "kind": "revisit",
+      "eligible": false,
+      "seed": 11129,
+      "fanout": 7
+    },
+    {
+      "id": "evaluation-control-05",
+      "kind": "missing",
+      "eligible": false,
+      "seed": 11172,
+      "fanout": 8
+    },
+    {
+      "id": "evaluation-control-06",
+      "kind": "independent",
+      "eligible": false,
+      "seed": 11215,
+      "fanout": 9
+    },
+    {
+      "id": "evaluation-control-07",
+      "kind": "mirror",
+      "eligible": false,
+      "seed": 11258,
+      "fanout": 10
+    },
+    {
+      "id": "evaluation-control-08",
+      "kind": "terminal",
+      "eligible": false,
+      "seed": 11301,
+      "fanout": 11
+    },
+    {
+      "id": "evaluation-control-09",
+      "kind": "revisit",
+      "eligible": false,
+      "seed": 11344,
+      "fanout": 12
+    },
+    {
+      "id": "evaluation-control-10",
+      "kind": "missing",
+      "eligible": false,
+      "seed": 11387,
+      "fanout": 4
+    },
+    {
+      "id": "evaluation-control-11",
+      "kind": "independent",
+      "eligible": false,
+      "seed": 11430,
+      "fanout": 5
+    },
+    {
+      "id": "evaluation-control-12",
+      "kind": "mirror",
+      "eligible": false,
+      "seed": 11473,
+      "fanout": 6
+    },
+    {
+      "id": "evaluation-control-13",
+      "kind": "terminal",
+      "eligible": false,
+      "seed": 11516,
+      "fanout": 7
+    },
+    {
+      "id": "evaluation-control-14",
+      "kind": "revisit",
+      "eligible": false,
+      "seed": 11559,
+      "fanout": 8
+    },
+    {
+      "id": "evaluation-control-15",
+      "kind": "missing",
+      "eligible": false,
+      "seed": 11602,
+      "fanout": 9
+    },
+    {
+      "id": "evaluation-control-16",
+      "kind": "independent",
+      "eligible": false,
+      "seed": 11645,
+      "fanout": 10
+    },
+    {
+      "id": "evaluation-control-17",
+      "kind": "mirror",
+      "eligible": false,
+      "seed": 11688,
+      "fanout": 11
+    },
+    {
+      "id": "evaluation-control-18",
+      "kind": "terminal",
+      "eligible": false,
+      "seed": 11731,
+      "fanout": 12
+    },
+    {
+      "id": "evaluation-control-19",
+      "kind": "revisit",
+      "eligible": false,
+      "seed": 11774,
+      "fanout": 4
+    },
+    {
+      "id": "evaluation-control-20",
+      "kind": "missing",
+      "eligible": false,
+      "seed": 11817,
+      "fanout": 5
+    }
+  ]
+}

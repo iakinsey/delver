@@ -67,6 +67,9 @@ func applyNativeOriginState(v *spineView, state nativeHTTPOrigin) {
 	v.Origins, _, _ = v.Origins.Insert([]byte(origin.Origin), origin)
 }
 func (s *SpineStore) restoreNativeOriginStates(v *spineView, refs []SpinePage) error {
+	if err := s.restorePatternPriorities(v, refs); err != nil {
+		return err
+	}
 	if s.httpRetryPolicy.Load() == nil {
 		return nil
 	}

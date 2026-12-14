@@ -609,24 +609,19 @@ test.describe("workspace protection", () => {
           .getByRole("navigation", { name: "Crawl views" })
           .getByRole("button", { name: "Crawl", exact: true })
           .click();
-        await page.getByText("Trap exclusions", { exact: true }).click();
-        await expect(
-          page.getByRole("button", {
-            name: `Restore ${family}-0.invalid`,
-            exact: true,
-          }),
-        ).toBeVisible();
+        await page.getByRole("button", { name: "Edit", exact: true }).click();
+        await page.getByText("Trap overrides", { exact: true }).click();
+        const restore = page
+          .locator(".trap-override-row")
+          .filter({ hasText: `${family}-0.invalid` })
+          .getByRole("button", { name: "Restore", exact: true });
+        await expect(restore).toBeVisible();
         const hosts = await api(request, "hosts", {
           crawl_id: record.id,
           query: `outside-${family}.invalid`,
         });
         expect(hosts.some((h) => h.visited > 0)).toBe(true);
-        await page
-          .getByRole("button", {
-            name: `Restore ${family}-0.invalid`,
-            exact: true,
-          })
-          .click();
+        await restore.click();
         await expect
           .poll(
             async () =>
@@ -634,6 +629,7 @@ test.describe("workspace protection", () => {
                 .length,
           )
           .toBe(2);
+        await page.getByRole("button", { name: "Cancel", exact: true }).click();
         await page
           .getByRole("navigation", { name: "Crawl views" })
           .getByRole("button", { name: "Network", exact: true })

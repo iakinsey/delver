@@ -218,6 +218,17 @@
   width: 100%;
   min-width: 800px;
 }
+.saved-record-table {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.trap-finding {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.trap-finding dd {
+  margin-inline-start: 0;
+}
 .saved-records td:first-child {
   min-width: 130px;
 }

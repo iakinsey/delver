@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/iakinsey/delver/protection"
+	"github.com/iakinsey/delver/trap"
 	"path/filepath"
 	"testing"
 	"time"
@@ -76,6 +77,24 @@ func TestSpineFrozenMovementPreservesAllNamespacesAndFencesSource(t *testing.T) 
 	}
 	if _, err = s.CommitEffects(ctx, NativeEffects{Identity: "record", AccountURLs: true, Edges: []report.URL{{URI: work[0].URL, Origin: "https://source.test/"}}, Visited: []string{work[0].URL}, Routing: &NativeRouting{Source: work[0].URL, Parts: []RoutingPart{{Target: "destination-shard", Work: []Work{work[1]}}}}}); err != nil {
 		t.Fatal(err)
+	}
+	settings := trap.Default()
+	settings.Expanded = trap.ExpandedDefault()
+	if err = s.setSurveyMode(ctx, true, surveySettingsEpoch(&settings)); err != nil {
+		t.Fatal(err)
+	}
+	profile, err := trap.BuildPageEvidence(work[0].URL, "", trap.Digest("harmless fixture"), trap.HashVector{1, 2, 3}, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finding, err := s.observePattern(ctx, "movement-observation", 1, profile, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := work[0]
+	probe.RequestID = "movement-probe"
+	if ok, err := s.reserveSiteSurvey(ctx, probe, finding, settings.Survey.Effective()); err != nil || !ok {
+		t.Fatal(ok, err)
 	}
 	before := spineMovementDigest(t, s)
 	handoff, err := s.Freeze(ctx)

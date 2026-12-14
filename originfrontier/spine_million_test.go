@@ -17,6 +17,7 @@ import (
 	"github.com/iakinsey/delver/protection"
 	"github.com/iakinsey/delver/report"
 	"github.com/iakinsey/delver/site"
+	"github.com/iakinsey/delver/trap"
 	"github.com/iakinsey/delver/types/message"
 )
 
@@ -70,6 +71,13 @@ func TestNativeFrontierMillionLifecycle(t *testing.T) {
 	var q *PagedQueue
 	open := func(strategy Strategy) {
 		options.Strategy = strategy
+		if strategy == TrapSurvey {
+			settings := trap.Default()
+			settings.Expanded = trap.ExpandedDefault()
+			options.Traps = &settings
+		} else {
+			options.Traps = nil
+		}
 		q, err = OpenSpineQueue(ctx, filepath.Join(root, "frontier"), options, 4)
 		if err != nil {
 			t.Fatal(err)
@@ -180,8 +188,27 @@ func TestNativeFrontierMillionLifecycle(t *testing.T) {
 	closeQueue()
 	seen := map[string]bool{}
 	completedTarget := 0
-	for _, strategy := range []Strategy{BreadthFirst, DepthFirst, HostDiverse, Adaptive} {
+	for _, strategy := range []Strategy{BreadthFirst, DepthFirst, HostDiverse, Adaptive, TrapSurvey} {
 		open(strategy)
+		if strategy == TrapSurvey {
+			// Exercise the real legacy-index upgrade over the million pending
+			// records, rather than merely selecting unclassified legacy heads.
+			done := false
+			for pass := 0; pass < 100000; pass++ {
+				worked, e := q.ProcessTrapMaintenance(ctx)
+				if e != nil {
+					t.Fatal(e)
+				}
+				if !worked {
+					done = true
+					break
+				}
+			}
+			if !done {
+				t.Fatal("pattern routing migration did not finish within bounded passes")
+			}
+			emit("pattern_index_migrated")
+		}
 		if err = q.Start(); err != nil {
 			t.Fatal(err)
 		}

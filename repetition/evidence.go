@@ -27,7 +27,7 @@ func PrepareEvidence(c message.CompositeAnalysis, links []string, settings Setti
 	return json.Marshal(StoredProfile{Success: c.Success, HTTPCode: c.HTTPCode, URI: c.URI, EffectiveURI: c.EffectiveURI, Version: ProfileVersion, MaxTextKiB: settings.MaxTextKiB, MaxDestinations: settings.MaxDestinations, Profile: profile, Reason: reason})
 }
 func ReplayEvidence(c message.CompositeAnalysis, settings Settings) (Profile, string, error) {
-	if c.AnalysisEvidence == nil || c.AnalysisEvidence.Version != 1 {
+	if c.AnalysisEvidence == nil || (c.AnalysisEvidence.Version != 1 && c.AnalysisEvidence.Version != 2) {
 		return Profile{}, "", fmt.Errorf("analysis evidence version unavailable")
 	}
 	var stored StoredProfile

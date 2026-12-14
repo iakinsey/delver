@@ -251,7 +251,7 @@ for (const mobile of [false, true]) {
         .getByRole("navigation", { name: "Crawl views" })
         .getByRole("button")
         .allTextContents(),
-    ).toEqual(["Crawl", "Search", "Network", "Logs"]);
+    ).toEqual(["Crawl", "Search", "Network", "Traps", "Logs"]);
   });
   test(`network unified panel statistics and families ${mobile ? "mobile" : "desktop"}`, async ({
     page,

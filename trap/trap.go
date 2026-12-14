@@ -3,6 +3,7 @@ package trap
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"github.com/iakinsey/delver/site"
 	"golang.org/x/net/html"
@@ -14,23 +15,31 @@ import (
 )
 
 type Settings struct {
-	CrossSiteLinks float64 `json:"cross_site_links"`
-	FreshLinks     float64 `json:"fresh_links"`
-	Enabled        bool    `json:"enabled"`
-	Automatic      bool    `json:"automatic"`
-	SiteWindow     int     `json:"site_window"`
-	FamilyWindow   int     `json:"family_window"`
-	Similarity     float64 `json:"similarity"`
-	Redundancy     float64 `json:"redundancy"`
-	Novelty        float64 `json:"novelty"`
-	MinimumSamples int     `json:"minimum_samples"`
-	MinimumLinks   int     `json:"minimum_links"`
+	Expanded       ExpandedSettings `json:"expanded,omitempty"`
+	Survey         SurveySettings   `json:"survey,omitempty"`
+	CrossSiteLinks float64          `json:"cross_site_links"`
+	FreshLinks     float64          `json:"fresh_links"`
+	Enabled        bool             `json:"enabled"`
+	Automatic      bool             `json:"automatic"`
+	SiteWindow     int              `json:"site_window"`
+	FamilyWindow   int              `json:"family_window"`
+	Similarity     float64          `json:"similarity"`
+	Redundancy     float64          `json:"redundancy"`
+	Novelty        float64          `json:"novelty"`
+	MinimumSamples int              `json:"minimum_samples"`
+	MinimumLinks   int              `json:"minimum_links"`
 }
 
 func Default() Settings {
 	return Settings{CrossSiteLinks: .5, FreshLinks: .5, Enabled: true, Automatic: true, SiteWindow: 20, FamilyWindow: 100, Similarity: .7, Redundancy: .8, Novelty: .05, MinimumSamples: 5, MinimumLinks: 8}
 }
 func (s Settings) Validate() error {
+	if err := s.Expanded.Validate(); err != nil {
+		return err
+	}
+	if err := s.Survey.Validate(); err != nil {
+		return err
+	}
 	if s.CrossSiteLinks < 0 || s.CrossSiteLinks > 1 || s.FreshLinks < 0 || s.FreshLinks > 1 || s.SiteWindow < 3 || s.SiteWindow > 200 || s.FamilyWindow < s.SiteWindow || s.FamilyWindow > 1000 || s.MinimumSamples < 2 || s.MinimumSamples > s.SiteWindow/2 || s.MinimumLinks < 2 || s.MinimumLinks > 10000 || s.Similarity < .5 || s.Similarity > 1 || s.Redundancy < .5 || s.Redundancy > 1 || s.Novelty < 0 || s.Novelty > .5 {
 		return fmt.Errorf("invalid trap detection windows or thresholds")
 	}
@@ -223,4 +232,38 @@ func voidTag(tag string) bool {
 		return true
 	}
 	return false
+}
+
+// Omit absent versioned extensions exactly as older definitions did. Legacy
+// detector epoch hashes must not change merely because the binary was updated.
+func (s Settings) MarshalJSON() ([]byte, error) {
+	type plain Settings
+	var expanded *ExpandedSettings
+	var survey *SurveySettings
+	if s.Expanded != (ExpandedSettings{}) {
+		v := s.Expanded
+		expanded = &v
+	}
+	if s.Survey != (SurveySettings{}) {
+		v := s.Survey
+		survey = &v
+	}
+	return json.Marshal(struct {
+		plain
+		Expanded *ExpandedSettings `json:"expanded,omitempty"`
+		Survey   *SurveySettings   `json:"survey,omitempty"`
+	}{plain(s), expanded, survey})
+}
+
+// Missing extensions remain absent even when decoding into new guided defaults.
+func (s *Settings) UnmarshalJSON(raw []byte) error {
+	type plain Settings
+	v := plain(*s)
+	v.Expanded = ExpandedSettings{}
+	v.Survey = SurveySettings{}
+	if e := json.Unmarshal(raw, &v); e != nil {
+		return e
+	}
+	*s = Settings(v)
+	return nil
 }

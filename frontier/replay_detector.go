@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/iakinsey/delver/repetition"
 	"github.com/iakinsey/delver/site"
+	"github.com/iakinsey/delver/trap"
 	"github.com/iakinsey/delver/types/message"
 	"io"
 	"net"
@@ -38,6 +39,7 @@ var replayDetectorPrefixes = []string{
 	message.AnalysisCompletionPrefix,
 	"trap/allow/", "trap/blocked/", "trap/family/", "trap/band/", "trap/gateway/", "trap/gateway-member/", "trap/evidence-receipt/", "trap/projection-receipt/",
 	"repeated/band/", "repeated/bucket/", "repeated/family/", "repeated/site/", "repeated/page/", "repeated/source/", "repeated/member/", "repeated/coverage/", "repeated/projection/",
+	"trap/pattern/", "trap/pattern-hold/", "trap/survey/", "trap/survey-delivery/", "trap/survey-hold/", "native/trap-owner-receipt/pattern/",
 }
 
 // ReplayDetectorRecords is an owner-controlled, bounded conversion primitive
@@ -56,6 +58,7 @@ func (s *Store) replayDetectorRecords(ctx context.Context, after string, limit i
 	prefixes := append([]string(nil), replayDetectorPrefixes...)
 	if migration {
 		prefixes = []string{"repeated/family/", "repeated/member/", "repeated/site/", "trap/family/", "trap/gateway/", "trap/gateway-member/", message.AnalysisCompletionPrefix}
+		prefixes = append(prefixes, "trap/pattern/", "trap/pattern-hold/", "trap/survey/", "trap/survey-delivery/", "trap/survey-hold/", "native/trap-owner-receipt/pattern/")
 	}
 	sort.Strings(prefixes)
 	err = s.view(func(tx *badger.Txn) error {
@@ -168,6 +171,19 @@ func ValidateReplayDetectorRecord(key string, raw []byte) error {
 	}
 	var target interface{}
 	switch {
+	case strings.HasPrefix(key, "trap/pattern/"):
+		target = &trap.Finding{}
+	case strings.HasPrefix(key, "trap/pattern-hold/"), strings.HasPrefix(key, "trap/survey-hold/"):
+		target = &trap.PatternHold{}
+	case strings.HasPrefix(key, "trap/survey/"):
+		target = &trap.SurveyScope{}
+	case strings.HasPrefix(key, "trap/survey-delivery/"):
+		target = &trap.SurveyDelivery{}
+	case strings.HasPrefix(key, "native/trap-owner-receipt/pattern/"):
+		target = &struct {
+			URI string `json:"uri"`
+			At  int64  `json:"at"`
+		}{}
 	case strings.HasPrefix(key, "trap/family/"):
 		target = &TrapFamily{}
 	case strings.HasPrefix(key, "trap/blocked/"):

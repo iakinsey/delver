@@ -40,6 +40,12 @@ for (const layout of ["desktop", "mobile"]) {
       connection: "direct",
       drain: false,
     });
+    // This scenario intentionally exercises the legacy backend. Expanded
+    // pattern detection has no legacy executor and must be disabled first.
+    await page.getByText("Trap detection", { exact: true }).click();
+    await page
+      .getByRole("checkbox", { name: "Expanded trap detection", exact: true })
+      .uncheck();
     await page
       .getByRole("button", { name: "Create and start", exact: true })
       .click();

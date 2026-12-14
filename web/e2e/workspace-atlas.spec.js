@@ -60,7 +60,7 @@ for (const mobile of [false, true])
         page
           .getByRole("navigation", { name: "Crawl views" })
           .getByRole("button"),
-      ).toHaveText(["Crawl", "Search", "Network", "Logs"]);
+      ).toHaveText(["Crawl", "Search", "Network", "Traps", "Logs"]);
       await expect(
         page.getByRole("button", {
           name: "Workspace configuration",

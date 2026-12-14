@@ -20,9 +20,24 @@ var ordinaryDetectorPrefixes = []string{
 	"native/repeated-event-receipt/", "native/repeated-source-receipt/",
 	// Append namespaces: persisted cleanup cursors store this ordinal.
 	"native/gateway-owner/",
+	"trap/pattern/", "trap/pattern-hold/", "trap/survey/", "trap/survey-delivery/", "trap/survey-hold/",
+	"trap/pattern-reconcile",
 }
 
 func detectorRowMatches(row Record, match func(string) bool) (clean []byte, changed bool, err error) {
+	if string(row.Key) == "trap/pattern-reconcile" {
+		var cursor struct {
+			After []byte `json:"after"`
+		}
+		if err := json.Unmarshal(row.Value, &cursor); err != nil {
+			return nil, false, err
+		}
+		for _, part := range strings.Split(string(cursor.After), "/") {
+			if (strings.Contains(part, ".") || net.ParseIP(part) != nil) && match(site.HTTPURL(part)) {
+				return nil, true, nil
+			}
+		}
+	}
 	for _, part := range strings.Split(string(row.Key), "/") {
 		if (strings.Contains(part, ".") || net.ParseIP(part) != nil) && match(site.HTTPURL(part)) {
 			return nil, true, nil
@@ -75,7 +90,7 @@ func (l *Lab) cleanDetectorMetadata(ctx context.Context, match func(string) bool
 					if verify {
 						return errors.New("blocked reference remains in detector metadata")
 					}
-					if strings.HasPrefix(prefix, "repeated/") || strings.HasPrefix(prefix, "native/") {
+					if strings.HasPrefix(prefix, "repeated/") || strings.HasPrefix(prefix, "native/") || strings.HasPrefix(prefix, "trap/pattern") {
 						clean = nil
 					}
 					changes := []Mutation{{Record: Record{row.Key, clean}, Delete: clean == nil}}

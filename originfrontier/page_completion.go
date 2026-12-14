@@ -59,6 +59,9 @@ func (q *PagedQueue) hasUnexcludedShardWork(ctx context.Context, store *SpineSto
 			return true, err
 		}
 		origin := raw.(spineOrigin)
+		if _, ok := spineOriginHead(origin, BreadthFirst, -1, view.PatternEnabled); !ok {
+			continue
+		}
 		if checked[origin.Site] {
 			continue
 		}

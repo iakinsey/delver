@@ -59,6 +59,16 @@ func DefaultCrawlDefinition() CrawlDefinition {
 	repeated := repetition.Default()
 	return CrawlDefinition{Reclamation: frontier.DefaultReclamation(), RepeatedPages: &repeated, RequestQueueCacheMB: 64, Traps: &traps, Fetch: &p, Network: DefaultNetworkSettings(), Name: "Untitled crawl", Seeds: []string{}, Feeds: []string{}, Scope: "same_domain", Strategy: "host_diverse", MaxDepth: 10, MaxHops: 3, RequestDelay: "100ms", Concurrency: 2, Revisit: "24h", Retention: frontier.DefaultRetention()}
 }
+
+// New-definition defaults are separate from legacy decoding and historical
+// compilation: opening an existing definition must not activate new detectors.
+func defaultNewCrawlDefinition() CrawlDefinition {
+	d := DefaultCrawlDefinition()
+	if defaultGuidedFrontierBackend() == OriginFrontierBackend {
+		d.Traps.Expanded = trap.ExpandedDefault()
+	}
+	return d
+}
 func decodeDefinition(raw json.RawMessage) (CrawlDefinition, error) {
 	d := DefaultCrawlDefinition()
 	d.Traps = nil // Omitted protection settings retain existing pipelines.
@@ -74,7 +84,14 @@ func decodeDefinition(raw json.RawMessage) (CrawlDefinition, error) {
 	return d, nil
 }
 func CompileCrawl(root, runID string, d CrawlDefinition) (config.Application, error) {
-	return compileCrawl(root, runID, d, false)
+	if d.Strategy == "trap_survey" || d.Traps != nil && d.Traps.Enabled && d.Traps.Expanded.Enabled {
+		return CompileOriginCrawl(root, runID, d)
+	}
+	app, err := compileCrawl(root, runID, d, false)
+	if err != nil {
+		return app, err
+	}
+	return prepareApplication(app)
 }
 func compileCrawl(root, runID string, d CrawlDefinition, allowEmpty bool) (config.Application, error) {
 	if d.RepeatedPages == nil {
@@ -239,15 +256,20 @@ func compileCrawl(root, runID string, d CrawlDefinition, allowEmpty bool) (confi
 		return config.Application{}, errs.NewRequestError(err.Error())
 	}
 	worker("save", "jsonl_sink", "results", "", map[string]interface{}{"path": filepath.Join(root, "results.jsonl"), "history": d.History}, false, 0, false)
-	worker("publish", "frontier_publisher", "", "", map[string]interface{}{"frontier_store": "frontier", "output_queue": "requests", "strategy": d.Strategy}, true, 100*time.Millisecond, false)
+	// This intermediate pipeline is also used to prepare legacy migration
+	// resources. Survey execution is compiled into the native queue below; the
+	// legacy publisher is removed by originPipeline, never run as a fallback.
+	publisherStrategy := d.Strategy
+	if publisherStrategy == "trap_survey" {
+		publisherStrategy = "host_diverse"
+	}
+	worker("publish", "frontier_publisher", "", "", map[string]interface{}{"frontier_store": "frontier", "output_queue": "requests", "strategy": publisherStrategy}, true, 100*time.Millisecond, false)
 	gc := d.Reclamation
 	if err := gc.Resolve(); err != nil {
 		return config.Application{}, errs.NewRequestError(err.Error())
 	}
 	worker("cleanup", "frontier_cleanup", "", "", map[string]string{"frontier_store": "frontier"}, true, min(time.Duration(d.Retention.CleanupInterval), time.Duration(gc.Interval)), false)
-	a, err = prepareApplication(a)
-	if err != nil {
-		return a, errs.NewRequestError(err.Error())
-	}
+	// Callers prepare once after selecting the final backend. The origin
+	// compiler's intermediate legacy resource is never a runnable pipeline.
 	return a, nil
 }

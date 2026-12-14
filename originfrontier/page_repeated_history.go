@@ -51,3 +51,26 @@ func (q *PagedQueue) MaintainStoredRepeated(ctx context.Context) (bool, error) {
 	}
 	return true, ctx.Err()
 }
+
+// AnalyzeStoredTraps reuses live derived inputs without fetching or discovery.
+func (q *PagedQueue) AnalyzeStoredTraps(ctx context.Context, id string, c message.CompositeAnalysis, links []string) error {
+	if c.Timestamp <= 0 {
+		return errors.New("stored trap observation timestamp unavailable")
+	}
+	if q.options.Traps == nil || !q.options.Traps.Enabled {
+		return errors.New("trap analysis is off")
+	}
+	if _, err := q.ObserveTrapAnalysis(ctx, id, c, *q.options.Traps); err != nil {
+		return err
+	}
+	_, err := q.observeGatewayAnalysis(ctx, id, c, *q.options.Traps)
+	return err
+}
+func (q *PagedQueue) MaintainStoredTraps(ctx context.Context) (bool, error) {
+	worked, err := q.ProcessTrapMaintenance(ctx)
+	if err != nil {
+		return false, err
+	}
+	debt, err := q.ProjectReports(ctx)
+	return !worked && debt == 0, err
+}

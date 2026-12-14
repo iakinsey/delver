@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"github.com/iakinsey/delver/protection"
 	"github.com/iakinsey/delver/repetition"
+	"github.com/iakinsey/delver/trap"
 	"github.com/iakinsey/delver/types"
 	"github.com/iakinsey/delver/types/features"
 	"github.com/iakinsey/delver/types/message"
@@ -32,6 +33,17 @@ func HasBody(c message.CompositeAnalysis) bool {
 	return false
 }
 func Prepare(c message.CompositeAnalysis, id string, settings repetition.Settings, policy *protection.Policy, retain bool, extraFields ...string) (message.CompositeAnalysis, error) {
+	return prepare(c, id, settings, policy, retain, false, extraFields...)
+}
+
+// PrepareWithTraps adds versioned trap evidence only for explicitly enabled
+// expanded detection. Existing custom pipelines keep their original work path.
+func PrepareWithTraps(c message.CompositeAnalysis, id string, settings repetition.Settings, policy *protection.Policy, retain bool, traps *trap.Settings, extraFields ...string) (message.CompositeAnalysis, error) {
+	enabled := traps != nil && traps.Enabled && traps.Expanded.Enabled
+	return prepare(c, id, settings, policy, retain, enabled, extraFields...)
+}
+func prepare(c message.CompositeAnalysis, id string, settings repetition.Settings, policy *protection.Policy, retain bool, trapsEnabled bool, extraFields ...string) (message.CompositeAnalysis, error) {
+
 	var declarationErr error
 	extraFields, declarationErr = declaredBodyFields(c.AnalysisEvidence, extraFields)
 	if declarationErr != nil {
@@ -43,6 +55,19 @@ func Prepare(c message.CompositeAnalysis, id string, settings repetition.Setting
 			return c, e
 		}
 		c.AnalysisEvidence = normalized
+		if len(normalized.Traps) > 0 {
+			var observation trap.PageEvidence
+			if err := json.Unmarshal(normalized.Traps, &observation); err != nil {
+				return c, err
+			}
+			uri := c.EffectiveURI
+			if uri == "" {
+				uri = c.URI
+			}
+			if observation.URI != uri {
+				return c, fmt.Errorf("trap evidence response location mismatch")
+			}
+		}
 	}
 
 	if c.AnalysisEvidence != nil {
@@ -95,6 +120,17 @@ func Prepare(c message.CompositeAnalysis, id string, settings repetition.Setting
 			return c, e
 		}
 		c.AnalysisEvidence = &message.AnalysisEvidence{BodyOutputs: extraFields, Version: 1, DeliveryID: id, Repeated: repeated, Protection: assessment}
+	}
+	if trapsEnabled && len(c.AnalysisEvidence.Traps) == 0 {
+		observation, e := TrapEvidence(c)
+		if e != nil {
+			return c, fmt.Errorf("prepare trap evidence: %w", e)
+		}
+		c.AnalysisEvidence.Version = 2
+		c.AnalysisEvidence.Traps, e = json.Marshal(observation)
+		if e != nil {
+			return c, e
+		}
 	}
 	c.AnalysisEvidence.BodyOutputs = extraFields
 	if !retain {
@@ -304,7 +340,7 @@ func Assessment(c message.CompositeAnalysis, p *protection.Policy) (protection.A
 		uri = c.URI
 	}
 	if c.AnalysisEvidence != nil {
-		if c.AnalysisEvidence.Version != 1 {
+		if c.AnalysisEvidence.Version != 1 && c.AnalysisEvidence.Version != 2 {
 			return protection.Assessment{}, false, fmt.Errorf("unsupported analysis evidence version")
 		}
 		s, e := p.ReplayAssessment(uri, c.AnalysisEvidence.Protection)

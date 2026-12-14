@@ -44,15 +44,22 @@ for (const layout of ["desktop", "mobile"])
     await page.getByRole("button", { name: "Edit", exact: true }).click();
     await expect(retention).not.toBeChecked();
     await page.getByText("Worker pipeline", { exact: true }).click();
+    await page.route("**/crawls/pipeline", async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await route.continue();
+    });
     await page
       .getByRole("button", { name: "Edit pipeline JSON", exact: true })
       .click();
+    await expect(retention).toBeDisabled();
+    const editor = page.getByLabel("Worker pipeline JSON", { exact: true });
+    await expect(editor).toBeVisible();
+    await page.unroute("**/crawls/pipeline");
     await expect(retention).not.toBeChecked();
     await retention.check();
     await page
       .getByRole("button", { name: "Apply storage settings", exact: true })
       .click();
-    const editor = page.getByLabel("Worker pipeline JSON", { exact: true });
     await expect
       .poll(
         async () =>

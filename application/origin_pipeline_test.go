@@ -9,8 +9,46 @@ import (
 
 	"github.com/iakinsey/delver/config"
 	"github.com/iakinsey/delver/frontier"
+	"github.com/iakinsey/delver/trap"
 	"github.com/stretchr/testify/require"
 )
+
+func TestExpandedTrapRegistryFenceCoversSavedDraftHistoricalAndExpertSettings(t *testing.T) {
+	d := DefaultCrawlDefinition()
+	settings := trap.Default()
+	settings.Expanded = trap.ExpandedDefault()
+	d.Traps = &settings
+	for name, record := range map[string]*CrawlRecord{
+		"saved":    {Definition: d},
+		"draft":    {Draft: &d},
+		"history":  {Runs: []CrawlRun{{Definition: d}}},
+		"expert":   {Expert: &config.Application{Config: config.Config{Traps: &settings}}},
+		"resource": {Expert: &config.Application{Resources: []config.Resource{{Parameters: json.RawMessage(`{"strategy":"trap_survey","opaque":9007199254740993123}`)}}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if record.Definition.Name == "" {
+				record.Definition = DefaultCrawlDefinition()
+			}
+			records := map[string]*CrawlRecord{"crawl": record}
+			version, e := originRegistryVersion(7, records)
+			require.NoError(t, e)
+			require.Equal(t, 8, version)
+			w, e := NewWorkspace(context.Background(), Options{DataDirectory: t.TempDir(), MaintenanceOnly: true})
+			require.NoError(t, e)
+			defer w.Close()
+			raw, e := json.Marshal(workspaceRegistry{Version: 7, Settings: w.settings, Crawls: records})
+			require.NoError(t, e)
+			require.ErrorContains(t, w.loadRegistry(raw), "workspace schema 8")
+			raw, e = json.Marshal(workspaceRegistry{Version: 8, Settings: w.settings, Crawls: records})
+			require.NoError(t, e)
+			require.NoError(t, w.loadRegistry(raw))
+			require.Equal(t, 8, w.registryVersion)
+			version, e = originRegistryVersion(8, nil)
+			require.NoError(t, e)
+			require.Equal(t, 8, version, "historical schema fencing must remain sticky")
+		})
+	}
+}
 
 func TestOriginRegistryVersionFencesUnknownAndLegacyReaders(t *testing.T) {
 	records := map[string]*CrawlRecord{"crawl": {Definition: DefaultCrawlDefinition(), Runs: []CrawlRun{{ID: "run", Definition: DefaultCrawlDefinition(), FrontierBackend: OriginFrontierBackend}}}}

@@ -122,7 +122,7 @@ func (w *Workspace) restoreOriginRegistryIfCompatible(ctx context.Context) error
 		w.mu.Unlock()
 		return nil
 	}
-	if w.registryVersion == 5 || w.registryVersion == 6 || w.registryVersion == 7 {
+	if w.registryVersion == 5 || w.registryVersion == 6 || w.registryVersion == 7 || w.registryVersion == 8 {
 		// Clock checkpoints independently require schema 5. Restoring the
 		// legacy indexes does not remove that requirement, and schema 5
 		// already fences binaries that cannot read origin catalog metadata.

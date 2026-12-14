@@ -13,6 +13,7 @@ export default function CrawlNavigation({ crawlId, active }) {
         ["Crawl", `${root}${query}`],
         ["Search", `${root}/search${query}`],
         ["Network", `${root}/network${query}`],
+        ["Traps", `${root}/traps${query}`],
         ["Logs", `${root}/logs${query}`],
       ].map(([label, path]) => (
         <button

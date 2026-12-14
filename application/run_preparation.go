@@ -19,18 +19,22 @@ func prepareRunPipeline(root string, run CrawlRun) (config.Application, error) {
 		return config.Application{}, fmt.Errorf("unsupported frontier backend %q", run.FrontierBackend)
 	}
 	if run.Expert == nil {
+		if run.Definition.Strategy == "trap_survey" && run.FrontierBackend != OriginFrontierBackend {
+			return config.Application{}, fmt.Errorf("trap survey requires an origin-first frontier; migrate this run before changing strategy")
+		}
 		app, err := compileCrawl(root, run.ID, run.Definition, true)
 		if err != nil {
 			return app, err
 		}
 		if run.FrontierBackend == OriginFrontierBackend {
 			app, err = originPipeline(root, run.Definition, app)
-			if err == nil {
-				app, err = prepareApplication(app)
-			}
 			if err != nil {
 				return app, err
 			}
+		}
+		app, err = prepareApplication(app)
+		if err != nil {
+			return app, err
 		}
 		if run.Continued > 0 {
 			return continuationPipeline(app)
@@ -141,7 +145,7 @@ func prepareApplication(app config.Application) (config.Application, error) {
 
 // Workspace previews and saves apply the same protection bounds as startup.
 func (w *Workspace) compileCrawl(root, runID string, d CrawlDefinition, backend ...string) (config.Application, error) {
-	app, e := CompileCrawl(root, runID, d)
+	app, e := compileCrawl(root, runID, d, false)
 	if e != nil {
 		return app, e
 	}
@@ -150,6 +154,9 @@ func (w *Workspace) compileCrawl(root, runID string, d CrawlDefinition, backend 
 	if len(backend) > 0 {
 		selected = backend[0]
 	}
+	if d.Strategy == "trap_survey" && selected != OriginFrontierBackend {
+		return app, fmt.Errorf("trap survey requires an origin-first frontier; migrate this run before changing strategy")
+	}
 	if selected == OriginFrontierBackend {
 		app, e = originPipeline(root, d, app)
 		if e != nil {
@@ -157,11 +164,7 @@ func (w *Workspace) compileCrawl(root, runID string, d CrawlDefinition, backend 
 		}
 		return prepareApplication(app)
 	}
-	prepared, err := prepareContentPolicy(app)
-	if err != nil {
-		return app, err
-	}
-	return prepared, Validate(prepared)
+	return prepareApplication(app)
 }
 
 // Embedded applications that do not register the native bundle keep their own

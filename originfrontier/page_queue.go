@@ -121,12 +121,26 @@ func newBackendPagedQueue(cores []*Core, pages []pageBackend, options ReadyQueue
 			return nil, errors.New("page store required")
 		}
 	}
+	for _, backend := range pages {
+		if native, ok := backend.(*SpinePageBackend); ok {
+			enabled := options.Traps != nil && options.Traps.Enabled && options.Traps.Automatic && options.Traps.Expanded.Enabled
+			if err := native.Store.setPatternEnforcement(context.Background(), enabled); err != nil {
+				return nil, err
+			}
+			if err := native.Store.setSurveyMode(context.Background(), options.Strategy == TrapSurvey, surveySettingsEpoch(options.Traps)); err != nil {
+				return nil, err
+			}
+		}
+	}
 	options.PageMode = true
 	ram, err := newOriginReadyQueue(cores, options)
 	if err != nil {
 		return nil, err
 	}
 	q := &PagedQueue{routingStarted: time.Now(), routingWake: make(chan struct{}, 8), ReadyQueue: ram, backends: pages, pageStop: make(chan struct{}), pageDone: make(chan struct{}), pageClosed: make(chan struct{}), reportWake: make(chan struct{}, 1)}
+	if options.Strategy == TrapSurvey {
+		ram.surveyAdmission.Store(&readySurveyAdmission{admit: q.surveyAdmission})
+	}
 	if options.Traps != nil && options.Traps.Enabled {
 		for _, backend := range pages {
 			if _, ok := backend.(*SpinePageBackend); !ok {
@@ -134,7 +148,15 @@ func newBackendPagedQueue(cores []*Core, pages []pageBackend, options ReadyQueue
 				return nil, errors.New("trap event processing requires native spine ownership")
 			}
 		}
-		ram.urlEligibility.Store(&readyURLEligibility{check: q.TrapSiteBlocked})
+		ram.urlEligibility.Store(&readyURLEligibility{check: q.TrapURLBlocked})
+		if options.Traps.Expanded.Enabled {
+			for _, backend := range pages {
+				if err := backend.(*SpinePageBackend).Store.enablePatternGroups(context.Background()); err != nil {
+					ram.Stop()
+					return nil, err
+				}
+			}
+		}
 	}
 	if options.Retry != nil {
 		ram.originAdmission.Store(&readyOriginAdmission{ready: q.nativeOriginReady, claim: q.claimNativeOriginProbe})
@@ -278,6 +300,7 @@ func pageWork(event PageEvent, slot int, shardID string) (Work, error) {
 	return w, err
 }
 func (q *PagedQueue) fillPages() {
+	surveyTurns := make([]uint64, len(q.backends))
 	defer close(q.pageDone)
 	cursors := make([]int64, len(q.backends))
 	offsets := make([]int, len(q.backends))
@@ -307,6 +330,13 @@ func (q *PagedQueue) fillPages() {
 			continue
 		}
 		for node, page := range q.backends {
+			selectionStrategy := q.options.Strategy
+			if selectionStrategy == TrapSurvey {
+				if !trapSurveyTurn(surveyTurns[node], q.options.Traps.Survey.Effective().ExplorationPercent) {
+					selectionStrategy = trapSurveyExplore
+				}
+				surveyTurns[node]++
+			}
 			select {
 			case <-q.pageStop:
 				return
@@ -335,7 +365,7 @@ func (q *PagedQueue) fillPages() {
 				if native, ok := page.(*SpinePageBackend); ok {
 					for candidate, name := range []string{"normal_pending", "repeated_pending", "retry_pending"}[:classCount] {
 						if room.counts[name] == 0 {
-							heads, e := native.ReadyClassHeads(context.Background(), PageOriginHead{}, 1, q.options.Strategy, candidate)
+							heads, e := native.ReadyClassHeads(context.Background(), PageOriginHead{}, 1, selectionStrategy, candidate)
 							if e == nil && len(heads) > 0 {
 								missingClass = true
 							}
@@ -377,7 +407,7 @@ func (q *PagedQueue) fillPages() {
 						e = errors.New("native class head capability required")
 					} else {
 						for attempt := 0; attempt < classCount; attempt++ {
-							heads, e = native.ReadyClassHeads(ctx, classAfter[node][class], 32, q.options.Strategy, class)
+							heads, e = native.ReadyClassHeads(ctx, classAfter[node][class], 32, selectionStrategy, class)
 							if e != nil || len(heads) > 0 {
 								break
 							}
@@ -386,7 +416,7 @@ func (q *PagedQueue) fillPages() {
 						}
 					}
 				} else {
-					heads, e = page.ReadyOriginHeads(ctx, originAfter[node], 32, q.options.Strategy)
+					heads, e = page.ReadyOriginHeads(ctx, originAfter[node], 32, selectionStrategy)
 				}
 			} else {
 				e = err
@@ -419,7 +449,7 @@ func (q *PagedQueue) fillPages() {
 					previous := positions[node][selectedPosition]
 					if class >= 0 && previous.sequence > 0 && (previous.complete || previous.sequence != head.Sequence) {
 						if native, ok := page.(*SpinePageBackend); ok {
-							sequence, found, e := native.nextClassPage(ctx, head.Origin, q.options.Strategy, class, uint64(previous.sequence), head.Sequence, previous.complete)
+							sequence, found, e := native.nextClassPage(ctx, head.Origin, selectionStrategy, class, uint64(previous.sequence), head.Sequence, previous.complete)
 							if e != nil {
 								err = e
 								break

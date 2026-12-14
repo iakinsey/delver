@@ -25,10 +25,13 @@ import (
 	"github.com/iakinsey/delver/frontier"
 	"github.com/iakinsey/delver/protection"
 	"github.com/iakinsey/delver/site"
+	"github.com/iakinsey/delver/trap"
 	dto "github.com/prometheus/client_model/go"
 )
 
 type SpinePage struct {
+	Pattern                string      `json:",omitempty"`
+	PatternIndexed         bool        `json:",omitempty"`
 	Retry                  bool        `json:",omitempty"`
 	Refs                   []SpinePage `json:",omitempty"`
 	Slots                  [16]byte
@@ -42,14 +45,25 @@ type SpinePage struct {
 	Completed              [16]byte
 }
 type spineOrigin struct {
-	Failures                  int
-	NotBefore, FailureExpires int64
-	ReadinessEpoch            uint64
-	CooldownLoaded            bool
-	Origin, Site              string
-	Breadth, Depth            *spineOrderTree
+	PatternDisabled                bool
+	SurveyMode                     bool
+	SurveyHeads                    [4]*spineOrderTree
+	Patterns                       *radix.Tree
+	EligibleBreadth, EligibleDepth *spineOrderTree
+	Failures                       int
+	NotBefore, FailureExpires      int64
+	ReadinessEpoch                 uint64
+	CooldownLoaded                 bool
+	Origin, Site                   string
+	Breadth, Depth                 *spineOrderTree
 }
 type spineView struct {
+	SurveyEpoch                               string
+	SurveyMode                                bool
+	SurveyReceipts                            bool
+	SurveyHolds                               *radix.Tree
+	PatternEnabled                            bool
+	PatternHolds                              *radix.Tree
 	Lifecycle                                 bool // Primary URL receipts may carry lifecycle-only scheduling state.
 	coldRevision                              uint64
 	cold                                      *coldSnapshot
@@ -98,6 +112,7 @@ type spineResult struct {
 var errSpineAlreadyCommitted = errors.New("spine mutation already committed")
 
 type SpineStore struct {
+	patternIndexEnabled                                                         atomic.Bool
 	clockNow                                                                    func() time.Time
 	httpRetryPolicy                                                             atomic.Pointer[frontier.RetryPolicy]
 	lifecyclePolicy                                                             atomic.Pointer[LifecyclePolicy]
@@ -188,9 +203,22 @@ func spineInsert(view spineView, page SpinePage) spineView {
 		} else {
 			origin = spineOrigin{Origin: ref.Origin, Site: ref.Site, Breadth: newSpineOrderTree(), Depth: newSpineOrderTree()}
 		}
+		origin.SurveyMode = view.SurveyMode
+		origin.PatternDisabled = !view.PatternEnabled
 		previous := origin
+		origin = updatePatternGroup(origin, ref, true, view.PatternHolds)
+		if view.SurveyHolds != nil && ref.Pattern != "" {
+			if activeSurveyHold(view, ref.Origin, ref.Pattern) {
+				origin = changePatternHeads(origin, originPatternGroup(origin, ref.Pattern), true)
+				g := originPatternGroup(origin, ref.Pattern)
+				g.SurveyHeld = true
+				origin.Patterns, _, _ = origin.Patterns.Insert([]byte(ref.Pattern), g)
+				origin = changePatternHeads(origin, g, false)
+			}
+		}
 		origin.Breadth = origin.Breadth.insert(spineOrder(*ref, false), ref)
 		origin.Depth = origin.Depth.insert(spineOrder(*ref, true), ref)
+		origin = shareSinglePatternIndexes(origin)
 		view = spineReadyDirectories(view, previous, origin)
 		view.Origins, _, _ = view.Origins.Insert([]byte(ref.Origin), origin)
 	}
@@ -202,8 +230,10 @@ func spineRemove(view spineView, page SpinePage) spineView {
 		if value, ok := view.Origins.Get([]byte(ref.Origin)); ok {
 			origin := value.(spineOrigin)
 			previous := origin
+			origin = updatePatternGroup(origin, &ref, false, view.PatternHolds)
 			origin.Breadth = origin.Breadth.remove(spineOrder(ref, false))
 			origin.Depth = origin.Depth.remove(spineOrder(ref, true))
+			origin = shareSinglePatternIndexes(origin)
 			view = spineReadyDirectories(view, previous, origin)
 			if origin.Breadth.Len() == 0 {
 				view.Origins, _, _ = view.Origins.Delete([]byte(ref.Origin))
@@ -296,6 +326,21 @@ func openSpineStore(path, token string, buckets []int, cacheMiB int, policy *pro
 		return fail(ErrFenced)
 	}
 	view := spineView{Lifecycle: formatVersion >= 24, Frozen: handoff.Frozen, Pages: radix.New(), Origins: radix.New(), Next: 1}
+	if formatVersion >= 31 {
+		prefix := spineEvidenceKey([]byte("trap/survey-delivery/"))
+		it, err := db.NewIter(nil)
+		if err != nil {
+			return fail(err)
+		}
+		view.SurveyReceipts = it.SeekGE(prefix) && bytes.HasPrefix(it.Key(), prefix)
+		err = it.Error()
+		if closeErr := it.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return fail(err)
+		}
+	}
 	meta, c, e := db.Get([]byte("totals"))
 	if e == nil {
 		var numbers []uint64
@@ -330,6 +375,15 @@ func openSpineStore(path, token string, buckets []int, cacheMiB int, policy *pro
 	}
 	if formatName == "resident-spine-10" && view.RoutingRecords > 0 {
 		return fail(errors.New("experimental routing format 10 must be drained with its matching binary before upgrading"))
+	}
+	view.PatternHolds, err = loadPatternHolds(db)
+	view.PatternEnabled = true
+	view.SurveyHolds, err = loadPatternHoldPrefix(db, "trap/survey-hold/")
+	if err != nil {
+		return fail(err)
+	}
+	if err != nil {
+		return fail(err)
 	}
 	iter, e := db.NewIter(&pebble.IterOptions{LowerBound: []byte{'h'}, UpperBound: []byte{'i'}})
 	if e != nil {
@@ -743,12 +797,12 @@ func (s *SpineStore) prepareAppend(view *spineView, batch *pebble.Batch, identit
 		}
 	}
 	first := work[0]
-	page := SpinePage{Sequence: view.Next, Identity: identity, Count: len(work), Origin: first.Origin, Site: first.Site, Depth: first.Depth, Hops: first.Hops, Repeated: first.Repeated, Retry: first.Retry, ReadyAt: first.ReadyAt}
+	page := SpinePage{PatternIndexed: s.patternIndexEnabled.Load(), Sequence: view.Next, Identity: identity, Count: len(work), Origin: first.Origin, Site: first.Site, Depth: first.Depth, Hops: first.Hops, Repeated: first.Repeated, Retry: first.Retry, ReadyAt: first.ReadyAt}
 	type groupKey struct {
-		origin, site    string
-		depth, hops     int
-		repeated, retry bool
-		ready           int64
+		origin, site, pattern string
+		depth, hops           int
+		repeated, retry       bool
+		ready                 int64
 	}
 	positions := map[groupKey]int{}
 	for slot, w := range work {
@@ -756,12 +810,12 @@ func (s *SpineStore) prepareAppend(view *spineView, batch *pebble.Batch, identit
 		if ready <= time.Now().UnixNano() {
 			ready = 0
 		}
-		key := groupKey{w.Origin, w.Site, w.Depth, w.Hops, w.Repeated, w.Retry, ready}
+		key := groupKey{w.Origin, w.Site, workPattern(w, page.PatternIndexed), w.Depth, w.Hops, w.Repeated, w.Retry, ready}
 		index, found := positions[key]
 		if !found {
 			index = len(page.Refs)
 			positions[key] = index
-			page.Refs = append(page.Refs, SpinePage{Sequence: page.Sequence, Origin: w.Origin, Site: w.Site, Depth: w.Depth, Hops: w.Hops, Repeated: w.Repeated, Retry: w.Retry, ReadyAt: ready, Ref: index})
+			page.Refs = append(page.Refs, SpinePage{Pattern: workPattern(w, page.PatternIndexed), Sequence: page.Sequence, Origin: w.Origin, Site: w.Site, Depth: w.Depth, Hops: w.Hops, Repeated: w.Repeated, Retry: w.Retry, ReadyAt: ready, Ref: index})
 		}
 		pageSetDone(&page.Refs[index].Slots, slot)
 		page.Refs[index].Count++
@@ -960,6 +1014,20 @@ func (s *SpineStore) Frame(ctx context.Context, sequence uint64) (PageEvent, err
 	if err != nil {
 		return PageEvent{}, err
 	}
+	if view.SurveyMode {
+		for i, w := range work {
+			if raw, ok := view.Origins.Get([]byte(w.Origin)); ok {
+				o := raw.(spineOrigin)
+				if o.Patterns != nil {
+					if shape, e := trap.Shape(w.URL); e == nil {
+						g := originPatternGroup(o, shape.Pattern)
+						work[i].SurveyPriority = g.Priority
+						work[i].SurveyFamily = g.Family
+					}
+				}
+			}
+		}
+	}
 	return PageEvent{Sequence: int64(sequence), Completed: page.Completed, Identity: page.Identity, Work: work}, nil
 }
 func (s *SpineStore) Head(origin string, strategy Strategy) (SpinePage, bool) {
@@ -972,7 +1040,7 @@ func (s *SpineStore) Head(origin string, strategy Strategy) (SpinePage, bool) {
 		return SpinePage{}, false
 	}
 	entry := value.(spineOrigin)
-	page, ok := spineOriginHead(entry, strategy, -1)
+	page, ok := spineOriginHead(entry, strategy, -1, view.PatternEnabled)
 	if !ok {
 		return SpinePage{}, false
 	}

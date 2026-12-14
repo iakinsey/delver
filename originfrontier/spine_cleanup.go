@@ -211,10 +211,10 @@ func rebuildSpinePage(page SpinePage, work []Work) SpinePage {
 	page.Refs = nil
 	first := true
 	type key struct {
-		origin, site    string
-		depth, hops     int
-		repeated, retry bool
-		ready           int64
+		origin, site, pattern string
+		depth, hops           int
+		repeated, retry       bool
+		ready                 int64
 	}
 	positions := map[key]int{}
 	for slot, w := range work {
@@ -225,12 +225,12 @@ func rebuildSpinePage(page SpinePage, work []Work) SpinePage {
 			page.Origin, page.Site, page.Depth, page.Hops, page.Repeated, page.Retry, page.ReadyAt = w.Origin, w.Site, w.Depth, w.Hops, w.Repeated, w.Retry, w.ReadyAt
 			first = false
 		}
-		k := key{w.Origin, w.Site, w.Depth, w.Hops, w.Repeated, w.Retry, w.ReadyAt}
+		k := key{w.Origin, w.Site, workPattern(w, page.PatternIndexed), w.Depth, w.Hops, w.Repeated, w.Retry, w.ReadyAt}
 		i, found := positions[k]
 		if !found {
 			i = len(page.Refs)
 			positions[k] = i
-			page.Refs = append(page.Refs, SpinePage{Sequence: page.Sequence, Origin: w.Origin, Site: w.Site, Depth: w.Depth, Hops: w.Hops, Repeated: w.Repeated, Retry: w.Retry, ReadyAt: w.ReadyAt, Ref: i})
+			page.Refs = append(page.Refs, SpinePage{Pattern: workPattern(w, page.PatternIndexed), Sequence: page.Sequence, Origin: w.Origin, Site: w.Site, Depth: w.Depth, Hops: w.Hops, Repeated: w.Repeated, Retry: w.Retry, ReadyAt: w.ReadyAt, Ref: i})
 		}
 		pageSetDone(&page.Refs[i].Slots, slot)
 		page.Refs[i].Count++

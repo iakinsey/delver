@@ -5,6 +5,7 @@ import Header from "./views/header";
 import NetworkGraph from "./views/page/networkGraph";
 import CrawlReport from "./views/page/crawlReport";
 import CrawlLogs from "./views/page/crawlLogs";
+import CrawlTraps from "./views/page/crawlTraps";
 import { WorkspaceLanding } from "./views/page/workspace";
 import {
   BrowserRouter as Router,
@@ -34,6 +35,9 @@ createRoot(document.getElementById("root")).render(
       />
       <Route exact path="/crawls/:crawlId/search">
         <CrawlReport />
+      </Route>
+      <Route exact path="/crawls/:crawlId/traps">
+        <CrawlTraps />
       </Route>
       <Route exact path="/crawls/:crawlId/logs">
         <CrawlLogs />

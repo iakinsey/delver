@@ -437,13 +437,17 @@ func registerPipelineWorkers(private bool) {
 func analysisCompletionScope(parameters json.RawMessage, configuration config.Config) (string, error) {
 	bodyFields := append([]string(nil), configuration.ContentBodyFields...)
 	sort.Strings(bodyFields)
+	version := 1
+	if configuration.Traps != nil && configuration.Traps.Enabled && configuration.Traps.Expanded.Enabled {
+		version = 2
+	}
 	raw, err := json.Marshal(struct {
 		Version        int
 		Parameters     json.RawMessage
 		Configuration  config.Config
 		BodyFields     []string
 		CrawlID, RunID string
-	}{1, parameters, configuration, bodyFields, configuration.RuntimeCrawlID, configuration.RuntimeRunID})
+	}{version, parameters, configuration, bodyFields, configuration.RuntimeCrawlID, configuration.RuntimeRunID})
 	if err != nil {
 		return "", err
 	}

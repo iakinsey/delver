@@ -25,6 +25,24 @@ func (q *PagedQueue) ProcessTrapMaintenance(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if settings.Expanded.Enabled {
+		for _, source := range sources {
+			ready, e := source.Store.buildPatternGroupsPass(ctx)
+			if e != nil {
+				return false, e
+			}
+			if !ready {
+				return true, nil
+			}
+			worked, e := source.Store.reconcilePatternHoldsPass(ctx, *settings)
+			if e != nil {
+				return false, e
+			}
+			if worked {
+				return true, nil
+			}
+		}
+	}
 	at := time.Now()
 	defer func() {
 		if c := q.controller.Load(); c != nil {

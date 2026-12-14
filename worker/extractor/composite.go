@@ -312,7 +312,7 @@ func (s *compositeExtractor) prepareContent(c message.CompositeAnalysis) (messag
 	if s.configuration.RepeatedPages != nil {
 		settings = *s.configuration.RepeatedPages
 	}
-	c, e := content.Prepare(c, string(c.RequestID), settings, s.configuration.HTTPClient.Protection, s.configuration.RetainTextContent, s.configuration.ContentBodyFields...)
+	c, e := content.PrepareWithTraps(c, string(c.RequestID), settings, s.configuration.HTTPClient.Protection, s.configuration.RetainTextContent, s.configuration.Traps, s.configuration.ContentBodyFields...)
 	if e != nil {
 		return c, e
 	}

@@ -18,6 +18,7 @@ export const strategyTitle = (v) =>
     breadth_first: "Breadth-first",
     depth_first: "Depth-first",
     adaptive: "Adaptive",
+    trap_survey: "Trap survey",
   })[v] || v;
 export const operationTitle = (v) =>
   ({

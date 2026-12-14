@@ -1056,6 +1056,22 @@
     {
       "file": "analysis-failure-diagnostics.spec.js",
       "title": "native failure cause is inspectable mobile"
+    },
+    {
+      "file": "workspace-matrix.spec.js",
+      "title": "interaction traversal-fixed-trap_survey"
+    },
+    {
+      "file": "workspace-matrix.spec.js",
+      "title": "interaction traversal-adaptive-trap_survey"
+    },
+    {
+      "file": "workspace-traps.spec.js",
+      "title": "trap survey configuration and pattern evidence desktop"
+    },
+    {
+      "file": "workspace-traps.spec.js",
+      "title": "trap survey configuration and pattern evidence mobile"
     }
   ]
 }

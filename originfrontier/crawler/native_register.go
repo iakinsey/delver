@@ -160,7 +160,7 @@ func openNativeResource(ctx context.Context, raw json.RawMessage, deps applicati
 		return nil, errors.New("native frontier path and positive pending capacity required")
 	}
 	switch p.Strategy {
-	case next.BreadthFirst, next.DepthFirst, next.HostDiverse, next.Adaptive:
+	case next.BreadthFirst, next.DepthFirst, next.HostDiverse, next.Adaptive, next.TrapSurvey:
 	default:
 		return nil, errors.New("unsupported native traversal strategy")
 	}

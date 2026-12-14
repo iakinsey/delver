@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/google/uuid"
+	"github.com/iakinsey/delver/content"
+	"github.com/iakinsey/delver/protection"
+	"github.com/iakinsey/delver/repetition"
 	"github.com/iakinsey/delver/trap"
 	"github.com/iakinsey/delver/types"
 	"github.com/iakinsey/delver/types/features"
@@ -42,8 +45,16 @@ func TestLiveProtectionStructuralHashesIndexWithoutIntegerOverflow(t *testing.T)
 	for i := range hashes {
 		hashes[i] = ^uint64(0) - uint64(i)
 	}
-	observation := trap.Observation{Signature: hashes, Targets: hashes[:8], Patterns: hashes[:12]}
-	composite := message.CompositeAnalysis{FetcherResponse: message.FetcherResponse{FetcherRequest: message.FetcherRequest{URI: "http://harmless.test/"}}, Features: map[string]interface{}{features.AdversarialField: features.Adversarial{Structure: &observation}}}
+	observation := trap.Observation{URI: "http://harmless.test/", Site: "harmless.test", Tokens: 64, Signature: hashes, Targets: hashes[:8], Patterns: hashes[:12]}
+	composite := message.CompositeAnalysis{FetcherResponse: message.FetcherResponse{FetcherRequest: message.FetcherRequest{URI: "http://harmless.test/"}, Success: true, HTTPCode: 200}, Features: map[string]interface{}{features.AdversarialField: features.Adversarial{Structure: &observation}, features.TextField: strings.Repeat("Harmless fixture with ordinary public information. ", 20), features.UrlField: features.URIs{"http://harmless.test/page/1"}}}
+	policy, e := protection.AssessmentSnapshot(1, nil)
+	require.NoError(t, e)
+	settings := trap.Default()
+	settings.Expanded = trap.ExpandedDefault()
+	composite, e = content.PrepareWithTraps(composite, "hash-delivery", repetition.Default(), policy, false, &settings)
+	require.NoError(t, e)
+	profile, e := content.TrapEvidence(composite)
+	require.NoError(t, e)
 	// Include the same generic JSON relay used by the durable worker pipeline.
 	raw, e := json.Marshal(composite)
 	require.NoError(t, e)
@@ -60,4 +71,8 @@ func TestLiveProtectionStructuralHashesIndexWithoutIntegerOverflow(t *testing.T)
 	var actual features.Adversarial
 	require.NoError(t, stored.Source.Load(features.AdversarialField, &actual))
 	require.Equal(t, observation, *actual.Structure)
+	replayed, e := content.TrapEvidence(stored.Source)
+	require.NoError(t, e)
+	require.Equal(t, profile, replayed)
+	require.False(t, content.HasBody(stored.Source))
 }

@@ -108,14 +108,14 @@ func (w *Workspace) handleRepeated(ctx context.Context, r *CrawlRecord, slot *cr
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
-	if action == "repeated_override" || action == "repeated_analyze" {
+	if action == "repeated_override" || action == "repeated_analyze" || action == "trap_analyze" {
 		if action == "repeated_override" && (len(req.Family) != 64) {
 			return nil, fmt.Errorf("family ID required")
 		}
 		input, _ := json.Marshal(req)
 		return w.acceptWorkflow(r, slot, action, req.Revision, req.ID, Operation{Input: input})
 	}
-	if action == "repeated_cancel" {
+	if action == "repeated_cancel" || action == "trap_cancel" {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		if req.Revision != r.Revision {
@@ -126,7 +126,7 @@ func (w *Workspace) handleRepeated(ctx context.Context, r *CrawlRecord, slot *cr
 		}
 		cancelled := false
 		for _, op := range r.Operations {
-			if op.ID == req.OperationID && op.Action == "repeated_analyze" && (op.State == "accepted" || op.State == "running") {
+			if op.ID == req.OperationID && (op.Action == "repeated_analyze" || op.Action == "trap_analyze") && (op.State == "accepted" || op.State == "running") {
 				op.CancelRequested = true
 				cancelled = true
 			}

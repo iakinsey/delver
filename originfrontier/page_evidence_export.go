@@ -16,7 +16,8 @@ import (
 
 // Prefix positions are persisted in administrative cursors. Append new
 // namespaces rather than changing their order.
-var legacyEvidenceExportPrefixes = []string{"native/family-directory/", "repeated/site/", "repeated/member/", "trap/allow/", "trap/blocked/", "trap/gateway/", "trap/gateway-member/", message.AnalysisCompletionPrefix}
+var legacyEvidenceExportPrefixes = []string{"native/family-directory/", "repeated/site/", "repeated/member/", "trap/allow/", "trap/blocked/", "trap/gateway/", "trap/gateway-member/", message.AnalysisCompletionPrefix,
+	"trap/pattern/", "trap/pattern-hold/", "trap/survey/", "trap/survey-delivery/", "trap/survey-hold/", "native/trap-owner-receipt/pattern/"}
 
 type evidenceExportCursor struct {
 	Shard, Prefix int

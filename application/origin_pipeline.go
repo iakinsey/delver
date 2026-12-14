@@ -20,7 +20,13 @@ func originRegistryVersion(version int, records map[string]*CrawlRecord) (int, e
 		if record == nil {
 			continue
 		}
+		if expandedTrapDefinition(record.Definition) || record.Draft != nil && expandedTrapDefinition(*record.Draft) || expandedTrapPipeline(record.Expert) || expandedTrapPipeline(record.ExpertDraft) {
+			version = max(version, 8)
+		}
 		for _, run := range record.Runs {
+			if expandedTrapDefinition(run.Definition) || expandedTrapPipeline(run.Expert) {
+				version = max(version, 8)
+			}
 			seenArchives := map[string]bool{}
 			for _, name := range run.FrontierArchives {
 				if !validFrontierArchiveName(name) || seenArchives[name] {
@@ -44,6 +50,35 @@ func originRegistryVersion(version int, records map[string]*CrawlRecord) (int, e
 	return version, nil
 }
 
+func expandedTrapDefinition(d CrawlDefinition) bool {
+	return d.Strategy == "trap_survey" || d.Traps != nil && (d.Traps.Expanded.Version != 0 || d.Traps.Survey.PatternBudget != 0)
+}
+func expandedTrapPipeline(a *config.Application) bool {
+	if a == nil {
+		return false
+	}
+	if a.Config.Traps != nil && (a.Config.Traps.Expanded.Version != 0 || a.Config.Traps.Survey.PatternBudget != 0) {
+		return true
+	}
+	for _, r := range a.Resources {
+		var p struct {
+			Strategy string `json:"strategy"`
+			Traps    *struct {
+				Expanded struct {
+					Version int `json:"version"`
+				} `json:"expanded"`
+				Survey struct {
+					PatternBudget int `json:"pattern_budget"`
+				} `json:"survey"`
+			} `json:"traps"`
+		}
+		if json.Unmarshal(r.Parameters, &p) == nil && (p.Strategy == "trap_survey" || p.Traps != nil && (p.Traps.Expanded.Version != 0 || p.Traps.Survey.PatternBudget != 0)) {
+			return true
+		}
+	}
+	return false
+}
+
 func validFrontierArchiveName(name string) bool {
 	return strings.HasPrefix(name, "frontier-archive-") && len(name) == len("frontier-archive-")+64 && strings.Trim(strings.TrimPrefix(name, "frontier-archive-"), "0123456789abcdef") == ""
 }
@@ -52,7 +87,7 @@ func validFrontierArchiveName(name string) bool {
 // compiler. Migration activation is separate: compiling does not move or delete
 // legacy state, replay seeds, or change saved definitions.
 func CompileOriginCrawl(root, runID string, d CrawlDefinition) (config.Application, error) {
-	app, err := CompileCrawl(root, runID, d)
+	app, err := compileCrawl(root, runID, d, false)
 	if err != nil {
 		return app, err
 	}

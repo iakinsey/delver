@@ -127,7 +127,7 @@ func (b *SpinePageBackend) readyHeads(ctx context.Context, after PageOriginHead,
 		if !ok {
 			return nil, errors.New("spine readiness directory lost origin")
 		}
-		page, ok := spineOriginHead(value.(spineOrigin), strategy, class)
+		page, ok := spineOriginHead(value.(spineOrigin), strategy, class, view.PatternEnabled)
 		if !ok {
 			return nil, errors.New("spine readiness directory lost class head")
 		}
@@ -342,10 +342,7 @@ func (b *SpinePageBackend) nextClassPage(ctx context.Context, origin string, str
 		return 0, false, nil
 	}
 	entry := raw.(spineOrigin)
-	tree := entry.Breadth
-	if strategy == DepthFirst {
-		tree = entry.Depth
-	}
+	tree := patternGroupTree(entry, strategy == DepthFirst)
 	it := tree.seek(key)
 	for visit := 0; visit < 129; visit++ {
 		k, candidate, found := it.next()

@@ -103,6 +103,17 @@ func main() {
 			case "/protection/unavailable-list":
 				http.Error(w, "controlled feed failure", 503)
 
+			case "/protection/pattern":
+				w.Header().Set("Content-Type", "text/html")
+				n, _ := strconv.ParseInt(r.URL.Query().Get("n"), 10, 64)
+				if n < 1 {
+					n = 1
+				}
+				fmt.Fprint(w, `<html><head><title>Controlled pagination</title></head><body><main><h1>Harmless repeated document</h1><p>Deterministic test content.</p>`)
+				for j := int64(0); j < 8; j++ {
+					fmt.Fprintf(w, `<a href="/protection/pattern?n=%d">Next</a>`, n*8+j+1)
+				}
+				fmt.Fprint(w, `</main></body></html>`)
 			case "/protection/trap":
 				w.Header().Set("Content-Type", "text/html")
 				family := r.URL.Query().Get("family")

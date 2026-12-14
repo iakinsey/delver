@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "enabled": true,
+  "url_expansion": true,
+  "content_variants": true,
+  "ancestry": true,
+  "navigation": true,
+  "distribution": true,
+  "window": 20,
+  "minimum_samples": 5,
+  "content_similarity": 0.95,
+  "redundancy": 0.9,
+  "new_url_fraction": 0.5,
+  "maximum_novelty": 0.1
+}

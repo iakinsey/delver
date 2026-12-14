@@ -15,7 +15,7 @@ func spineFormatVersion(raw []byte) (int, bool) {
 		return 0, false
 	}
 	version, err := strconv.Atoi(strings.TrimPrefix(text, prefix))
-	return version, err == nil && version >= 2 && version <= 30 && text == prefix+strconv.Itoa(version)
+	return version, err == nil && version >= 2 && version <= 31 && text == prefix+strconv.Itoa(version)
 }
 
 // Grouped owner preparations must see a format fence staged by an earlier

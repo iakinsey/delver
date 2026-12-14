@@ -37,7 +37,12 @@ type nativeRepeatedAnalysisResult struct {
 // implementations keep the ordinary discovery/report interfaces unchanged.
 // Detector preparation remains the discovery worker's responsibility; this
 // durability boundary does not replace or bypass its decisions.
-func (q *PagedQueue) CommitAnalysis(ctx context.Context, id string, analysis message.CompositeAnalysis, requests []message.FetcherRequest, edges []report.URL) (bool, error) {
+func (q *PagedQueue) CommitAnalysis(ctx context.Context, id string, analysis message.CompositeAnalysis, requests []message.FetcherRequest, edges []report.URL) (handled bool, returnErr error) {
+	defer func() {
+		if handled && returnErr == nil {
+			returnErr = q.finishSurveyAnalysis(ctx, analysis)
+		}
+	}()
 	if q.reportReceiver.Load() == nil || q.options.SynchronousGraph && !q.options.NativeURLAccounting {
 		if q.options.RepeatedPages != nil && q.options.RepeatedPages.Mode != "off" || q.options.Traps != nil && q.options.Traps.Enabled {
 			return true, errors.New("repeated-page processing requires bound native report projection")

@@ -28,7 +28,7 @@ func (w *Workspace) loadRegistry(data []byte) error {
 		return err
 	}
 	if envelope.Version != 0 {
-		if envelope.Version != 2 && envelope.Version != 3 && envelope.Version != 4 && envelope.Version != 5 && envelope.Version != 6 && envelope.Version != 7 {
+		if envelope.Version != 2 && envelope.Version != 3 && envelope.Version != 4 && envelope.Version != 5 && envelope.Version != 6 && envelope.Version != 7 && envelope.Version != 8 {
 			return fmt.Errorf("unsupported workspace schema %d", envelope.Version)
 		}
 		if envelope.Version == 2 {
@@ -47,6 +47,9 @@ func (w *Workspace) loadRegistry(data []byte) error {
 			return err
 		}
 		if version != envelope.Version {
+			if version == 8 {
+				return fmt.Errorf("expanded trap settings require workspace schema 8")
+			}
 			if version == 7 {
 				return fmt.Errorf("retired frontier ownership requires workspace schema 7")
 			}

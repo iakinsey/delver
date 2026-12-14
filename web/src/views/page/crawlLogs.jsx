@@ -20,9 +20,10 @@ export default function CrawlLogs() {
     history = useHistory();
   const params = new URLSearchParams(location.search),
     runId = params.get("run_id") || "",
-    allRuns = params.get("all_runs") === "1";
-  const [draft, setDraft] = useState(empty),
-    [filters, setFilters] = useState(empty),
+    allRuns = params.get("all_runs") === "1",
+    selectedHost = params.get("host") || "";
+  const [draft, setDraft] = useState(() => ({ ...empty, host: selectedHost })),
+    [filters, setFilters] = useState(() => ({ ...empty, host: selectedHost })),
     [cursors, setCursors] = useState([""]),
     [result, setResult] = useState(null),
     [error, setError] = useState(""),
@@ -35,6 +36,11 @@ export default function CrawlLogs() {
     setCursors([""]);
     setResult(null);
   }, [crawlId, runId, allRuns]);
+  useEffect(() => {
+    setDraft((v) => ({ ...v, host: selectedHost }));
+    setFilters((v) => ({ ...v, host: selectedHost }));
+    setCursors([""]);
+  }, [crawlId, selectedHost]);
   useEffect(() => {
     let live = true,
       timer;
@@ -97,6 +103,7 @@ export default function CrawlLogs() {
   }
   function selectRun(value) {
     const search = new URLSearchParams();
+    if (selectedHost) search.set("host", selectedHost);
     if (value === "all") search.set("all_runs", "1");
     else if (value) search.set("run_id", value);
     history.push({ pathname: location.pathname, search: search.toString() });

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/iakinsey/delver/protection"
 	"github.com/iakinsey/delver/repetition"
+	"github.com/iakinsey/delver/trap"
 	"github.com/iakinsey/delver/types/message"
 	"io"
 	"sort"
@@ -29,7 +30,7 @@ func strictEvidence(raw []byte, target interface{}) error {
 func decodeEvidence(evidence *message.AnalysisEvidence) (repetition.StoredProfile, protection.StoredAssessment, []string, error) {
 	var profile repetition.StoredProfile
 	var assessment protection.StoredAssessment
-	if evidence == nil || evidence.Version != 1 {
+	if evidence == nil || (evidence.Version != 1 && evidence.Version != 2) {
 		return profile, assessment, nil, fmt.Errorf("unsupported analysis evidence version")
 	}
 	if e := strictEvidence(evidence.Repeated, &profile); e != nil {
@@ -47,6 +48,22 @@ func normalizeEvidence(evidence *message.AnalysisEvidence) (*message.AnalysisEvi
 		return nil, e
 	}
 	next := *evidence
+	if len(evidence.Traps) > 0 {
+		if evidence.Version < 2 {
+			return nil, fmt.Errorf("trap evidence requires version 2")
+		}
+		var observation trap.PageEvidence
+		if err := strictEvidence(evidence.Traps, &observation); err != nil {
+			return nil, err
+		}
+		if err := observation.Validate(); err != nil {
+			return nil, err
+		}
+		next.Traps, e = json.Marshal(observation)
+		if e != nil {
+			return nil, e
+		}
+	}
 	next.BodyOutputs = fields
 	next.Repeated, e = json.Marshal(profile)
 	if e != nil {

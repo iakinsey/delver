@@ -14,6 +14,7 @@ import (
 	"github.com/iakinsey/delver/frontier"
 	"github.com/iakinsey/delver/protection"
 	"github.com/iakinsey/delver/report"
+	"github.com/iakinsey/delver/trap"
 	"github.com/iakinsey/delver/util"
 )
 
@@ -349,7 +350,7 @@ func (w *Workspace) executeOriginFirstMigration(r *CrawlRecord, slot *crawlSlot,
 		blocked := func(raw string) bool { return matcher.Matches(raw) || matcher.MatchesDomain(raw) }
 		imported := int64(0)
 		page, err := source.ReadDetectorMigrationPage(ctx, progress.DetectorCursor, 128, blocked, func(row frontier.ReplayDetectorRecord) error {
-			if !strings.HasPrefix(row.Key, "trap/gateway/") && !strings.HasPrefix(row.Key, "trap/gateway-member/") && !strings.HasPrefix(row.Key, "trap/family/") && !strings.HasPrefix(row.Key, "repeated/family/") && !strings.HasPrefix(row.Key, "repeated/site/") && !strings.HasPrefix(row.Key, "repeated/member/") {
+			if !trap.IsMetadataKey(row.Key) && !strings.HasPrefix(row.Key, "trap/gateway/") && !strings.HasPrefix(row.Key, "trap/gateway-member/") && !strings.HasPrefix(row.Key, "trap/family/") && !strings.HasPrefix(row.Key, "repeated/family/") && !strings.HasPrefix(row.Key, "repeated/site/") && !strings.HasPrefix(row.Key, "repeated/member/") {
 				return nil
 			}
 			owner, ok := resource.(interface {

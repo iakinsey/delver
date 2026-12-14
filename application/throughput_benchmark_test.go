@@ -28,6 +28,13 @@ func benchmarkWorkspaceCapacityStates(b *testing.B, showReport, states bool) {
 	if states {
 		pages = 512
 	}
+	if raw := os.Getenv("DELVER_CAPACITY_PAGES"); raw != "" {
+		value, e := strconv.Atoi(raw)
+		if e != nil || value < 128 || value > 8192 {
+			b.Fatal("DELVER_CAPACITY_PAGES must be 128–8192")
+		}
+		pages = value
+	}
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
@@ -40,6 +47,7 @@ func benchmarkWorkspaceCapacityStates(b *testing.B, showReport, states bool) {
 	defer site.Close()
 	var elapsed time.Duration
 	var last *RuntimeSnapshot
+	var observed *RuntimeSnapshot
 	for i := 0; i < b.N; i++ {
 		w, err := NewWorkspace(context.Background(), Options{DataDirectory: b.TempDir()})
 		if err != nil {
@@ -103,6 +111,9 @@ func benchmarkWorkspaceCapacityStates(b *testing.B, showReport, states bool) {
 			if err = json.Unmarshal(encoded, &state); err != nil {
 				b.Fatal(err)
 			}
+			if state.Runtime.Runtime != nil {
+				observed = state.Runtime.Runtime
+			}
 
 			if states && !restarted && state.Runtime.Runtime != nil && state.Runtime.Runtime.Fetch != nil && state.Runtime.Runtime.Fetch.Totals.Successes >= 16 && len(state.Runs) > 0 && state.Runs[0].State != "completed" {
 				if err = w.Close(); err != nil {
@@ -149,6 +160,15 @@ func benchmarkWorkspaceCapacityStates(b *testing.B, showReport, states bool) {
 			b.Fatal(err)
 		}
 		if !complete || last == nil || last.Fetch == nil {
+			if observed != nil {
+				raw, _ := json.Marshal(observed)
+				b.Log("incomplete pipeline snapshot: " + string(raw))
+			}
+			if os.Getenv("DELVER_CAPACITY_DIAGNOSTICS") == "1" {
+				stack := make([]byte, 2<<20)
+				n := runtime.Stack(stack, true)
+				b.Log(string(stack[:n]))
+			}
 			b.Fatal("pipeline did not complete")
 		}
 		if last.Fetch.Totals.Successes != int64(pages) {

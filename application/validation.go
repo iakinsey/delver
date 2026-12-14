@@ -50,6 +50,15 @@ func validateParameters(app config.Application, resources map[string]config.Reso
 		if e := app.Config.Traps.Validate(); e != nil {
 			return e
 		}
+		if app.Config.Traps.Enabled && app.Config.Traps.Expanded.Enabled {
+			supported := false
+			for _, resource := range app.Resources {
+				supported = supported || resource.Type == "origin_frontier"
+			}
+			if !supported {
+				return fmt.Errorf("expanded trap detection requires a native origin frontier")
+			}
+		}
 	}
 
 	if app.Config.Fetch != nil {
@@ -145,6 +154,9 @@ func validateParameters(app config.Application, resources map[string]config.Reso
 		if target != nil {
 			if err := decodeParameters(r.Parameters, target); err != nil {
 				return fmt.Errorf("resource %s: %w", r.Name, err)
+			}
+			if params, ok := target.(*frontier.StoreParams); ok && params.Traps != nil && params.Traps.Enabled && params.Traps.Expanded.Enabled {
+				return fmt.Errorf("resource %s: expanded trap detection requires a native origin frontier", r.Name)
 			}
 		}
 		if target != nil {

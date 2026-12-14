@@ -3,6 +3,7 @@ package originfrontier
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 
@@ -85,6 +86,23 @@ func (s *SpineStore) applyCompactCleanup(view *spineView, batch *pebble.Batch, r
 		size += len(row.Key) + len(row.Value)
 		if size > maximumPageEventBytes-(32<<10) {
 			return errors.New("compact cleanup exceeds byte budget")
+		}
+		if row.Delete && (bytes.HasPrefix(row.Key, []byte("trap/pattern-hold/")) || bytes.HasPrefix(row.Key, []byte("trap/survey-hold/"))) {
+			prior, e := s.preparedURLValue(view, spineEvidenceKey(row.Key))
+			if e != nil {
+				return e
+			}
+			if len(prior) > 0 {
+				var h patternHold
+				if e = json.Unmarshal(prior, &h); e != nil {
+					return e
+				}
+				if h.Survey {
+					*view = setSurveyPatternHeld(*view, h.Origin, h.Pattern, false)
+				} else {
+					*view = setPatternHeld(*view, h.Origin, h.Pattern, false)
+				}
+			}
 		}
 		raw := row.Value
 		if row.Delete {

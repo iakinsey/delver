@@ -21,6 +21,7 @@ type AnalysisEvidence struct {
 	DeliveryID  string          `json:"delivery_id"`
 	Repeated    json.RawMessage `json:"repeated"`
 	Protection  json.RawMessage `json:"protection"`
+	Traps       json.RawMessage `json:"traps,omitempty"`
 }
 
 func (s *CompositeAnalysis) Has(key string) bool {

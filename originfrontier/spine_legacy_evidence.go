@@ -36,6 +36,12 @@ func (q *PagedQueue) ImportLegacyDetectorRecord(ctx context.Context, operation s
 	}
 	var bucket int
 	switch {
+	case expandedTrapMetadata(row.Key):
+		var err error
+		bucket, err = trapMetadataBucket(row.Key)
+		if err != nil {
+			return err
+		}
 	case strings.HasPrefix(row.Key, message.AnalysisCompletionPrefix):
 		c, err := message.DecodeAnalysisCompletion(row.Value)
 		if err != nil {
@@ -104,6 +110,8 @@ func (s *SpineStore) importLegacyDetectorRecord(ctx context.Context, operation s
 	}
 	var rows []codec.Mutation
 	switch {
+	case expandedTrapMetadata(row.Key):
+		rows = []codec.Mutation{{Record: codec.Record{Key: []byte(row.Key), Value: bytes.Clone(row.Value)}}}
 	case strings.HasPrefix(row.Key, "repeated/family/"):
 		rows, e = codec.PrepareLegacyRepeatedFamily(ctx, reader, operation, row)
 	case strings.HasPrefix(row.Key, "trap/family/"):
@@ -150,7 +158,7 @@ func (s *SpineStore) importLegacyDetectorRecord(ctx context.Context, operation s
 	// Pin the preexisting family/site generation. A live writer cannot be
 	// overwritten by an administrative conversion prepared against older state.
 	var anchor []byte
-	if strings.Contains(row.Key, "/family/") {
+	if strings.HasPrefix(row.Key, "repeated/family/") || strings.HasPrefix(row.Key, "trap/family/") {
 		anchor = []byte(fmt.Sprintf("family/%x/head", sha256.Sum256([]byte(row.Key))))
 	} else {
 		anchor = []byte(row.Key)
@@ -233,6 +241,21 @@ func (s *SpineStore) importLegacyDetectorRecord(ctx context.Context, operation s
 				if e = preparedURLSet(v, b, spineEvidenceKey(r.Key), raw); e != nil {
 					return e
 				}
+				if strings.HasPrefix(string(r.Key), "trap/survey-delivery/") && !r.Delete {
+					v.SurveyReceipts = true
+				}
+				if strings.HasPrefix(string(r.Key), "trap/pattern-hold/") || strings.HasPrefix(string(r.Key), "trap/survey-hold/") {
+					var h patternHold
+					if e = json.Unmarshal(raw, &h); e != nil {
+						return e
+					}
+					if h.Survey {
+						*v = setSurveyPatternHeld(*v, h.Origin, h.Pattern, h.Epoch == v.SurveyEpoch)
+						v.SurveyHolds, _, _ = v.SurveyHolds.Insert(patternHoldKey(h.Origin, h.Pattern), h)
+					} else {
+						*v = setPatternHeld(*v, h.Origin, h.Pattern, true)
+					}
+				}
 			}
 			if final {
 				if e = preparedURLSet(v, b, receiptKey, []byte(digest)); e != nil {
@@ -240,6 +263,9 @@ func (s *SpineStore) importLegacyDetectorRecord(ctx context.Context, operation s
 				}
 			}
 			version := 29
+			if expandedTrapMetadata(row.Key) {
+				version = 31
+			}
 			if strings.HasPrefix(row.Key, message.AnalysisCompletionPrefix) {
 				version = 30
 			}

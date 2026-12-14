@@ -16,6 +16,7 @@ import (
 	"github.com/iakinsey/delver/queue"
 	"github.com/iakinsey/delver/report"
 	"github.com/iakinsey/delver/resource/objectstore"
+	"github.com/iakinsey/delver/trap"
 	"github.com/iakinsey/delver/types"
 	"github.com/iakinsey/delver/types/message"
 	"github.com/iakinsey/delver/worker"
@@ -366,5 +367,27 @@ func TestAnalysisCompletionScopeIncludesRuntimeContentContract(t *testing.T) {
 	changed, e = analysisCompletionScope(raw, conf)
 	if e != nil || changed == first {
 		t.Fatal("another run reused scope", e)
+	}
+}
+
+func TestExpandedDetectionPreservesLegacyCompletionScopes(t *testing.T) {
+	settings := trap.Default()
+	// Recorded from checkpoint 28df68f, before the new evidence contract.
+	for _, fixture := range []struct {
+		configuration config.Config
+		want          string
+	}{
+		{config.Config{}, "3b7c558d22e235b1112c9e8342c7be1a71520b46db3d42788d570330c3303627"},
+		{config.Config{Traps: &settings}, "27fcc9bbcd7e66a1ad0aab13626348cc12103add6fffe28a44632303fb3ff50a"},
+	} {
+		got, e := analysisCompletionScope(json.RawMessage(`{"enabled":["title"],"opaque":9007199254740993123}`), fixture.configuration)
+		if e != nil || got != fixture.want {
+			t.Fatal("legacy completion proof invalidated", got, fixture.want, e)
+		}
+	}
+	settings.Expanded = trap.ExpandedDefault()
+	got, e := analysisCompletionScope(json.RawMessage(`{"enabled":["title"],"opaque":9007199254740993123}`), config.Config{Traps: &settings})
+	if e != nil || got == "27fcc9bbcd7e66a1ad0aab13626348cc12103add6fffe28a44632303fb3ff50a" {
+		t.Fatal("new evidence contract reused legacy completion proof", got, e)
 	}
 }

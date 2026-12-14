@@ -9,9 +9,22 @@ import (
 	"time"
 
 	"github.com/iakinsey/delver/frontier"
+	"github.com/iakinsey/delver/trap"
 	"github.com/iakinsey/delver/types/message"
 	"github.com/stretchr/testify/require"
 )
+
+func TestLegacyRestorationRejectsUnrestoredExpandedSettings(t *testing.T) {
+	d := DefaultCrawlDefinition()
+	d.Traps.Expanded = trap.ExpandedDefault()
+	var w Workspace
+	err := w.executeNativeOriginRestore(context.Background(), nil, nil, nil, maintenanceRequest{}, CrawlRun{Definition: d})
+	require.ErrorContains(t, err, "disable expanded detection")
+	d.Traps.Expanded.Enabled = false
+	d.Strategy = "trap_survey"
+	err = w.executeNativeOriginRestore(context.Background(), nil, nil, nil, maintenanceRequest{}, CrawlRun{Definition: d})
+	require.ErrorContains(t, err, "legacy traversal")
+}
 
 func TestWorkspaceOriginRestoreKeepsCurrentRunAndRegistry(t *testing.T) {
 	w, cid, rid := maintenanceFixture(t)

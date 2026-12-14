@@ -6,7 +6,7 @@ import { createMemoryHistory } from "history";
 import CrawlNavigation from "./crawlNavigation";
 
 describe("Crawl navigation", () => {
-  for (const active of ["Crawl", "Search", "Network", "Logs"])
+  for (const active of ["Crawl", "Search", "Network", "Traps", "Logs"])
     it(`shares navigation from ${active} and preserves historical reports`, () => {
       cleanup();
       const history = createMemoryHistory({
@@ -21,6 +21,7 @@ describe("Crawl navigation", () => {
         "Crawl",
         "Search",
         "Network",
+        "Traps",
         "Logs",
       ]);
       expect(
@@ -35,6 +36,10 @@ describe("Crawl navigation", () => {
       fireEvent.click(screen.getByRole("button", { name: "Network" }));
       expect(history.location.pathname + history.location.search).toBe(
         "/crawls/crawl-id/network?run_id=run-id",
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Traps" }));
+      expect(history.location.pathname + history.location.search).toBe(
+        "/crawls/crawl-id/traps?run_id=run-id",
       );
       fireEvent.click(screen.getByRole("button", { name: "Logs" }));
       expect(history.location.pathname + history.location.search).toBe(
